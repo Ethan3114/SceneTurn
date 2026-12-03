@@ -6,6 +6,8 @@
   <p>
     <a href="https://sceneturn.ethan-g.online/zh-CN#trial"><strong>试玩《潮汐尽头》 ↗</strong></a>
     &nbsp;·&nbsp;
+    <a href="#在素材画布上做一段纸艺短片">看素材生成过程</a>
+    &nbsp;·&nbsp;
     <a href="https://sceneturn.ethan-g.online/zh-CN/projects">进入创作台 ↗</a>
   </p>
   <a href="https://sceneturn.ethan-g.online/zh-CN#trial">
@@ -23,11 +25,62 @@
 
 ## 这样的互动影片怎么做
 
-### 准备镜头和声音
+### 在素材画布上做一段纸艺短片
 
-登录创作台，把拍好的视频、图片和声音导入项目。也可以在素材工作台放入一张海防站的参考图，告诉 AI 这个场景要发生什么，接着制作剧本、分镜图和视频。生成视频前，可以核对镜头的首尾画面和动作。
+木桌上，一只红纸船慢慢折成蓝纸鹤，接着变成黄纸风车，最后收拢成绿纸盒。这段短片只用了四张生成图。相邻两个镜头共用一张图，就能把三个变化接起来。
 
-![素材工作台中，创作者选用海防站参考图，在对话框里填写生成要求](projects/SceneTurn/frontend/public/sceneturn/home/ai.webp)
+登录创作台，打开项目里的 **素材 → 生成素材 → 手动编辑画布**。从一张卡片的右侧拖到另一张卡片的左侧，就能把前者的文字、图片或视频交给后者使用。下图是第一镜的画布，点击可以放大查看连线。
+
+![第一镜的素材画布，脚本拆出的镜头文字连到图片和视频节点，纸船与纸鹤的画面也接入视频节点](projects/SceneTurn/docs/readme/materials/workflow-overview.webp)
+
+#### 脚本节点 · 把动作拆成镜头
+
+在「添加节点」里选择「脚本」。选择「剧本生成分镜脚本」，就能把故事梗概连到脚本生成器，再写下拆镜要求，例如「分成三个镜头，每镜两秒，标出起始画面和结束画面」。手头有角色图时，也可以从「角色生成分镜脚本」开始。
+
+![左侧是纸艺故事梗概，连线右侧是脚本生成器和拆镜要求](projects/SceneTurn/docs/readme/materials/script-node.webp)
+
+已经想好怎么拍，也可以点击「自己编写分镜脚本」。下面这张表按现有成片整理，第一镜写的是「红色纸船展开，折成一只蓝色纸鹤」，时长 2 秒，固定机位。接下来，图片节点要确定纸船和纸鹤各长什么样，视频节点要表现从船到鹤的折叠过程。
+
+![纸艺分镜表，逐镜填写时长、画面和动作](projects/SceneTurn/docs/readme/materials/storyboard.webp)
+
+#### 图片节点 · 给每个动作选定起点和终点
+
+在分镜表的「准备资产」中勾选镜头，点击「生成分镜图」。画布会把这一镜的文字连到图片生成节点。还可以像下图一样接入参考图，要求模型保留折痕、木桌和侧光。选好模型和图片规格，点击「核对生图内容」。已有合适的图片，也可以直接在分镜表中选用。
+
+![红纸船和蓝纸鹤两张参考图连到同一个图片节点，面板中显示缩略图、画面要求和生成设置](projects/SceneTurn/docs/readme/materials/image-node.webp)
+
+| 第一镜首帧 | 第一镜尾帧／第二镜首帧 | 第二镜尾帧／第三镜首帧 | 第三镜尾帧 |
+| --- | --- | --- | --- |
+| ![木桌上的红色纸船](projects/SceneTurn/docs/readme/materials/frame-1.webp) | ![木桌上的蓝色纸鹤](projects/SceneTurn/docs/readme/materials/frame-2.webp) | ![木桌上的黄色纸风车](projects/SceneTurn/docs/readme/materials/frame-3.webp) | ![木桌上的绿色纸盒](projects/SceneTurn/docs/readme/materials/frame-4.webp) |
+
+#### 视频节点 · 让两个画面之间发生变化
+
+为各镜选好分镜图后，点击「分镜转视频」。第一镜的视频节点同时接收本镜动作说明、红纸船首帧和蓝纸鹤尾帧。选择「首尾帧」模式，核对两张图的顺序、动作、时长与分辨率，再确认生成。第二镜接着使用**同一张蓝纸鹤**作为首帧，所以前一镜停下的位置就是下一镜开始的位置。下图左边是第一镜播放到 1.1 秒时的画面，右边是这一镜的设置。
+
+![视频生成节点显示首帧与尾帧参考，以及镜头文字和视频参数](projects/SceneTurn/docs/readme/materials/video-node.webp)
+
+#### 成片 · 把三个镜头连起来
+
+视频生成完成后，把三个视频结果按镜头顺序连到「智能剪辑」节点。打开「素材混剪」，可以逐段预览，调整顺序和裁切范围。确认后点击「导出到画布」，画布上就会出现一个可以直接播放和下载的成片节点。
+
+![素材混剪窗口列出纸船、纸鹤和纸风车的三个镜头，播放器可预览选中的片段](projects/SceneTurn/docs/readme/materials/editing.webp)
+
+这是从这次画布中导出的短片，全长约 **6 秒**。
+
+![纸艺短片的实际生成画面，木桌上的红纸船依次变成蓝纸鹤、黄纸风车和绿纸盒](projects/SceneTurn/docs/readme/materials/finished-preview.webp)
+
+[下载 720p 纸艺短片（MP4）](projects/SceneTurn/docs/readme/materials/finished.mp4?raw=1)
+
+选中成片，点击「加入场景时间线」，就可以继续剪辑，或给它加上观众能按的按钮。
+
+<details>
+<summary>查看成片节点和「第一幕」的场景时间线</summary>
+
+![画布中，三段视频接入智能剪辑节点，导出的成片在旁边播放](projects/SceneTurn/docs/readme/materials/output-node.webp)
+
+![纸艺成片已加入第一幕的场景时间线，播放头停在 3.52 秒](projects/SceneTurn/docs/readme/materials/scene-timeline.webp)
+
+</details>
 
 ### 在画布上分出两条路
 
