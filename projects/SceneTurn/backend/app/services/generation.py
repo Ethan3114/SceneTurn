@@ -17,10 +17,11 @@ from app.agent_models import AgentRun, AgentStep
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.security import decode_secret
-from app.db import json_array_items
+from app.db import json_array_items, poll_worker_database
 from app.image_models import ImageJob
 from app.models import Asset, Budget, Canvas, Generation, Operation, Project, ProviderSettings, TextGeneration
 from app.services import canvas_video_inputs
+from app.services.prompt_review import apply_reviewed_prompt
 from app.services.media import download_video, resolve_asset_path
 from app.services.projects import iso_timestamp, lock_write, require_project, require_revision
 from app.services.video_join import join_videos
@@ -430,7 +431,8 @@ def _clip(scene: dict, clip_id: str) -> dict | None:
     return next((clip for track in timeline.get("tracks", []) for clip in track.get("clips", []) if clip.get("id") == clip_id), None)
 
 
-def quote_generation(session: Session, project_id: str, owner_id: str, payload: dict, settings: Settings, *, manage_transaction: bool = True, retry_of: Generation | None = None) -> Generation:
+def quote_generation(session: Session, project_id: str, owner_id: str, payload: dict, settings: Settings, *, manage_transaction: bool = True,
+        canvas_request: bool = False, retry_of: Generation | None = None) -> Generation:
     if manage_transaction:
         lock_write(session)
     project = require_project(session, project_id, owner_id)
@@ -438,7 +440,7 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
         payload = {key: value for key, value in payload.items() if key != "modelProfileId"}
     if payload.get("outputNodeId") is None:
         payload = {key: value for key, value in payload.items() if key != "outputNodeId"}
-    optional = {"ratio", "firstFrameNodeId", "lastFrameNodeId", "referenceVideoNodeId", "referenceImageNodeIds", "videoInputMode"}
+    optional = {"ratio", "firstFrameNodeId", "lastFrameNodeId", "referenceVideoNodeId", "referenceImageNodeIds", "videoInputMode", "reviewedPrompt", "reviewedPromptTaskId"}
     payload = {key: value for key, value in payload.items() if key not in optional or value is not None}
     if payload.get("referenceImageNodeIds") == []:
         payload.pop("referenceImageNodeIds")
@@ -457,6 +459,8 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
     source, source_digest, composition = _canvas_composition(session, project, payload["sceneId"], payload["sourceNodeId"], payload["prompt"], payload.get("outputNodeId"),
         video_media=tuple(requested_media), ignore_unassigned_media=payload.get("videoInputMode") == "text", include_connected_text=include_connected_text)
     drama_task = _node_metadata(source).get("dramaTask")
+    apply_reviewed_prompt(session, project, payload["sceneId"], source, composition, payload, "video_prompt",
+        require_draft=canvas_request and drama_task == "clip")
     if drama_task not in {None, "clip"}:
         raise AppError(422, "GENERATION_TASK_UNSUPPORTED", "视频模型用于分镜视频，请选择对应的生成功能")
     if payload.get("clipId"):
@@ -532,6 +536,10 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
     if payload.get("boundaryFrames"):
         from app.services.video_boundaries import validate_frozen_boundaries
         validate_frozen_boundaries(session, owner_id, payload["boundaryFrames"], settings)
+        if canvas_media:
+            frames = [{key: item[key] for key in ("type", "assetId", "sha256")} for item in canvas_media]
+            if frames != payload["boundaryFrames"]["frames"]:
+                raise AppError(409, "VIDEO_BOUNDARIES_CHANGED", "提示词所用的首尾帧与序列锁定的图片不一致")
         frozen["boundaryFrames"] = payload["boundaryFrames"]
     if payload.get("reservedClipId") and payload.get("boundaryFrames", {}).get("sourceType") != "media_sequence":
         raise AppError(422, "GENERATION_TARGET_INVALID", "固定新片段标识必须来自真实连续视频序列")
@@ -707,9 +715,11 @@ def confirm_generation(session: Session, generation_id: str, owner_id: str, conf
     elif composition_version == 1:
         request = generation.input_json["request"]
         requested_media = canvas_video_inputs.requested_media(request)
-        _, current_source, composition = _canvas_composition(session, project, generation.scene_id, generation.source_node_id, generation.input_json["sourcePrompt"], generation.input_json.get("outputNodeId"),
+        source, current_source, composition = _canvas_composition(session, project, generation.scene_id, generation.source_node_id, generation.input_json["sourcePrompt"], generation.input_json.get("outputNodeId"),
             video_media=tuple(requested_media), ignore_unassigned_media=request.get("videoInputMode") == "text",
             include_connected_text=generation.input_json.get("includeConnectedText", False))
+        if request.get("reviewedPromptTaskId"):
+            apply_reviewed_prompt(session, project, generation.scene_id, source, composition, request, "video_prompt")
         if any(composition.get(key) != generation.input_json.get(key) for key in ("sourcePrompt", "prompt", "inputs", "outputNodeId")):
             raise AppError(409, "GENERATION_INPUT_CHANGED", "来源节点或参考素材已变化，请重新查看报价")
         if requested_media:
@@ -1106,6 +1116,12 @@ def _acquire_lease(factory: sessionmaker, worker_id: str) -> bool:
         return result.rowcount == 1
 
 
+def _release_lease(factory: sessionmaker, worker_id: str) -> None:
+    with factory() as session:
+        session.execute(update(Budget).where(Budget.id == "global", Budget.lease_owner == worker_id).values(lease_owner=None, lease_expires_at=None))
+        session.commit()
+
+
 async def _wait_event(event: asyncio.Event, seconds: float) -> bool:
     try:
         await asyncio.wait_for(event.wait(), timeout=seconds)
@@ -1114,23 +1130,28 @@ async def _wait_event(event: asyncio.Event, seconds: float) -> bool:
     return True
 
 
+def _renew_lease(factory: sessionmaker, worker_id: str) -> bool:
+    now = time.time()
+    with factory() as session:
+        result = session.execute(update(Budget).where(Budget.id == "global", Budget.lease_owner == worker_id, Budget.lease_expires_at > now).values(lease_expires_at=now + LEASE_SECONDS))
+        if result.rowcount != 1:
+            return False
+        session.execute(update(Generation).where(Generation.lease_owner == worker_id, Generation.status.in_(ACTIVE_STATUSES)).values(lease_expires_at=now + LEASE_SECONDS))
+        session.commit()
+        return True
+
+
 async def _heartbeat(factory: sessionmaker, worker_id: str, completed: asyncio.Event, processing: asyncio.Task) -> None:
     while not await _wait_event(completed, LEASE_SECONDS / 4):
-        now = time.time()
-        with factory() as session:
-            result = session.execute(update(Budget).where(Budget.id == "global", Budget.lease_owner == worker_id, Budget.lease_expires_at > now).values(lease_expires_at=now + LEASE_SECONDS))
-            if result.rowcount != 1:
-                session.rollback()
-                processing.cancel()
-                raise AppError(409, "WORKER_LEASE_LOST", "任务执行租约已失效，已停止当前处理")
-            session.execute(update(Generation).where(Generation.lease_owner == worker_id, Generation.status.in_(ACTIVE_STATUSES)).values(lease_expires_at=now + LEASE_SECONDS))
-            session.commit()
+        if not await asyncio.to_thread(_renew_lease, factory, worker_id):
+            processing.cancel()
+            raise AppError(409, "WORKER_LEASE_LOST", "任务执行租约已失效，已停止当前处理")
 
 
 async def worker_loop(settings: Settings, factory: sessionmaker, stop_event: asyncio.Event) -> None:
     worker_id = str(uuid.uuid4())
     while not stop_event.is_set():
-        if _acquire_lease(factory, worker_id):
+        if await poll_worker_database(_acquire_lease, factory, worker_id):
             completed = asyncio.Event()
             processing = asyncio.create_task(_process_one(settings, factory, worker_id))
             heartbeat = asyncio.create_task(_heartbeat(factory, worker_id, completed, processing))
@@ -1139,7 +1160,5 @@ async def worker_loop(settings: Settings, factory: sessionmaker, stop_event: asy
             finally:
                 completed.set()
                 await heartbeat
-                with factory() as session:
-                    session.execute(update(Budget).where(Budget.id == "global", Budget.lease_owner == worker_id).values(lease_owner=None, lease_expires_at=None))
-                    session.commit()
+                await poll_worker_database(_release_lease, factory, worker_id)
         await _wait_event(stop_event, min(settings.poll_interval, 15))

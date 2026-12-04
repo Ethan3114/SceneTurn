@@ -4,14 +4,15 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, get_db
 from app.api.generations import GenerationResult
+from app.api.text_generations import TextCreate
 from app.core.config import get_settings
 from app.media_models import MediaAdoption, MediaSequence
-from app.media_schemas import AdoptionApplied, AdoptionCheck, AdoptionConfirm, AdoptionEnvelope, AdoptionKeep, CandidateList, MediaOperation, SequenceCreate, SequenceEnvelope
+from app.media_schemas import AdoptionApplied, AdoptionCheck, AdoptionConfirm, AdoptionEnvelope, AdoptionKeep, CandidateList, MediaOperation, SegmentQuote, SequenceCreate, SequenceEnvelope
 from app.models import Asset, Canvas, Generation, User
 from app.services.canvas_delivery import public_project_envelope
 from app.services.generation import generation_view
 from app.services.media_adoptions import adoption_view, apply_adoption, check_adoption, conflict_issues, keep_current
-from app.services.media_sequences import create_sequence, quote_segment, sequence_view
+from app.services.media_sequences import create_sequence, prepare_segment_prompt, quote_segment, sequence_view
 from app.services.projects import project_envelope, require_project, require_scene
 
 
@@ -25,8 +26,13 @@ def create(project_id: str, scene_id: str, body: SequenceCreate, user: User = De
     return {"sequence": sequence_view(session, sequence), "project": public_project_envelope(session, user.id, project_envelope(session, project))}
 
 
+@router.post("/projects/{project_id}/media-sequences/{sequence_id}/segments/{shot_key}/prompt-input", response_model=TextCreate, response_model_exclude_none=True, status_code=201)
+def prompt_input(project_id: str, sequence_id: str, shot_key: str, body: MediaOperation, user: User = Depends(current_user), session: Session = Depends(get_db)):
+    return prepare_segment_prompt(session, project_id, sequence_id, shot_key, user.id, body, get_settings())
+
+
 @router.post("/projects/{project_id}/media-sequences/{sequence_id}/segments/{shot_key}/quote", response_model=GenerationResult, status_code=201)
-def quote(project_id: str, sequence_id: str, shot_key: str, body: MediaOperation, user: User = Depends(current_user), session: Session = Depends(get_db)):
+def quote(project_id: str, sequence_id: str, shot_key: str, body: SegmentQuote, user: User = Depends(current_user), session: Session = Depends(get_db)):
     return {"generation": generation_view(quote_segment(session, project_id, sequence_id, shot_key, user.id, body, get_settings()))}
 
 
@@ -78,6 +84,7 @@ def candidates(project_id: str, scene_id: str, conversation_id: str | None = Non
             "durationSeconds": asset.duration_ms / 1000 if asset and asset.duration_ms else None,
             "resolution": generation.input_json.get("resolution"), "confirmationHash": generation.input_hash,
             "projectRevision": generation.project_revision,
+            "reviewedPrompt": generation.input_json.get("prompt") if generation.status == "awaiting_confirmation" and generation.input_json.get("reviewedPromptTaskId") else None,
             "frames": [{"type": item["type"], "assetId": item["assetId"]} for item in generation.input_json.get("boundaryFrames", {}).get("frames", [])]})
     adoptions = session.scalars(select(MediaAdoption).where(MediaAdoption.owner_id == user.id,
         MediaAdoption.project_id == project_id, MediaAdoption.scene_id == scene_id).order_by(MediaAdoption.created_at.desc())).all()

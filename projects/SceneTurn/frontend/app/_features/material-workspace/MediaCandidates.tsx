@@ -2,13 +2,36 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTaskPolling } from '@/app/_hooks/useTaskPolling';
-import { assetContentUrl, operationId } from '@/app/_utils/cloudApi';
-import { applyMediaAdoption, checkMediaAdoption, confirmMediaCandidate, createMediaSequence, getMediaCandidates, keepMediaVersion, quoteSequenceSegment, type MediaCandidate, type MediaCandidates as CandidateData, type MediaSequence, type SequenceSegmentInput } from '@/app/_utils/mediaCandidateApi';
+import { assetContentUrl, operationId, type ReviewedMediaPrompt } from '@/app/_utils/cloudApi';
+import { applyMediaAdoption, checkMediaAdoption, confirmMediaCandidate, createMediaSequence, draftSequencePrompt, getMediaCandidates, keepMediaVersion, quoteSequenceSegment, type MediaCandidate, type MediaCandidates as CandidateData, type MediaSequence, type SequenceSegmentInput } from '@/app/_utils/mediaCandidateApi';
 import { syncProjectSession } from '@/app/_utils/syncProjectSession';
 import { useMaterialWorkspace } from './store';
 import { taskLabels } from '@/app/_features/creation-canvas/GenerationTaskCard';
+import { textGenerationStatus } from '@/app/_features/creation-canvas/TextGenerationTaskCard';
 
 const activeCandidateStatuses = new Set(['queued', 'submitting', 'processing', 'downloading']);
+const activePromptStatuses = new Set(['queued', 'starting', 'submitting', 'running']);
+
+function SegmentPrompt({ segment, busy, onDraft, onReview }: {
+  segment: MediaSequence['segments'][number]; busy: boolean; onDraft: () => void; onReview: (reviewed: ReviewedMediaPrompt) => void;
+}) {
+  const [edit, setEdit] = useState<{ id: string; text: string } | null>(null);
+  const draft = segment.promptDraft;
+  const text = edit && edit.id === draft?.id ? edit.text : draft?.text ?? '';
+  return <>
+    <button type="button" disabled={busy || Boolean(draft && activePromptStatuses.has(draft.status))} onClick={onDraft}>
+      {draft ? '重新撰写本段提示词' : '使用 sd25-pe 撰写本段提示词'}
+    </button>
+    {draft && <p role="status">{textGenerationStatus[draft.status] ?? draft.status}</p>}
+    {draft?.error && <p role="alert">{draft.error}</p>}
+    {draft?.status === 'ready' && draft.text !== null && <>
+      <label>本段视频提示词 · sd25-pe<textarea rows={8} maxLength={20000} value={text} disabled={busy}
+        onChange={(event) => setEdit({ id: draft.id, text: event.target.value })} /></label>
+      <button type="button" className="material-primary" disabled={busy || !text.trim()}
+        onClick={() => onReview({ reviewedPromptTaskId: draft.id, reviewedPrompt: text })}>确认提示词并准备本段视频</button>
+    </>}
+  </>;
+}
 
 function SequenceBuilder({ data, conversationId, busy, perform }: { data: CandidateData; conversationId: string; busy: boolean; perform: (action: () => Promise<void>) => Promise<void> }) {
   const [frames, setFrames] = useState<string[]>(['', '']);
@@ -39,6 +62,7 @@ export default function MediaCandidates({ projectId, sceneId, conversationId, on
   projectId: string; sceneId: string; conversationId: string; onGenerationConfirmed: (id: string) => void | Promise<void>;
 }) {
   const [data, setData] = useState<CandidateData | null>(null);
+  const [scope, setScope] = useState<'conversation' | 'scene'>('conversation');
   const [busy, setBusy] = useState(false);
   const operationRef = useRef<{ key: string; id: string } | null>(null);
   const reads = useRef({ version: 0 });
@@ -49,12 +73,12 @@ export default function MediaCandidates({ projectId, sceneId, conversationId, on
     const current = reads.current;
     const request = ++current.version;
     try {
-      const next = await getMediaCandidates(projectId, sceneId, conversationId);
+      const next = await getMediaCandidates(projectId, sceneId, scope === 'conversation' ? conversationId : null);
       if (request === current.version) setData(next);
     } catch (problem) {
       if (request === current.version) throw problem;
     }
-  }, [projectId, sceneId, conversationId]);
+  }, [projectId, sceneId, conversationId, scope]);
   const load = useCallback(async () => {
     try { await refresh(); }
     catch (problem) { useMaterialWorkspace.setState({ error: problem instanceof Error ? problem.message : '候选读取失败' }); }
@@ -66,20 +90,18 @@ export default function MediaCandidates({ projectId, sceneId, conversationId, on
   }, [load, workspaceProgress, workspaceRevision]);
   const needsCandidatePolling = data?.candidates.some((candidate) => activeCandidateStatuses.has(candidate.status)
     && !workspaceTasks?.some((task) => task.id === candidate.generationId && activeCandidateStatuses.has(task.status)));
-  useTaskPolling(!busy && Boolean(needsCandidatePolling), 2500, load);
+  const pendingPrompts = data?.sequences.some((sequence) => sequence.segments.some((segment) => segment.promptDraft && activePromptStatuses.has(segment.promptDraft.status)));
+  useTaskPolling(!busy && Boolean(needsCandidatePolling || pendingPrompts), 2500, load);
   async function perform(action: () => Promise<void>) {
     setBusy(true);
     try { await action(); await refresh(); await syncProjectSession(projectId); await useMaterialWorkspace.getState().refresh(); operationRef.current = null; useMaterialWorkspace.setState({ error: '' }); }
-    catch (problem) { useMaterialWorkspace.setState({ error: problem instanceof Error ? problem.message : '素材操作失败' }); }
+    catch (problem) { await load(); useMaterialWorkspace.setState({ error: problem instanceof Error ? problem.message : '素材操作失败' }); }
     finally { setBusy(false); }
   }
   function operation(key: string) {
     const value = operationRef.current?.key === key ? operationRef.current : { key, id: operationId() };
     operationRef.current = value;
     return value.id;
-  }
-  async function prepare(sequence: MediaSequence, key: string) {
-    if (data) await quoteSequenceSegment(projectId, sequence.id, key, data.revision, operation(`quote:${sequence.id}:${key}:${data.revision}`));
   }
   async function check(candidate: MediaCandidate) {
     if (!data) return;
@@ -89,11 +111,22 @@ export default function MediaCandidates({ projectId, sceneId, conversationId, on
   if (!data) return <p className="material-subtle">正在读取视频候选…</p>;
   const pending = data.adoptions.filter((item) => ['ready', 'duration_conflict', 'blocked', 'stale'].includes(item.status));
   return <section className="material-media-candidates" data-testid="material-media-candidates"><h4>连续视频与候选</h4>
-    <SequenceBuilder data={data} conversationId={conversationId} busy={busy} perform={perform} />
-    {data.sequences.map((sequence) => <details key={sequence.id} open className="material-sequence"><summary>{sequence.title} · {sequence.frames.length}张图片 / {sequence.segments.length}段视频</summary>{sequence.segments.map((segment) => <article key={segment.key} className="material-segment"><strong>{segment.title} · {segment.duration}秒 · {segment.resolution}</strong><div className="material-video-boundaries"><figure><img alt={`${segment.title}首帧`} src={assetContentUrl(segment.firstFrame.assetId)} /><figcaption>首帧</figcaption></figure><figure><img alt={`${segment.title}尾帧`} src={assetContentUrl(segment.lastFrame.assetId)} /><figcaption>尾帧</figcaption></figure></div><button type="button" disabled={busy} onClick={() => { void perform(() => prepare(sequence, segment.key)); }}>准备本段视频</button></article>)}</details>)}
+    <div role="group" aria-label="分镜显示范围">{([['conversation', '当前对话'], ['scene', '整个场景']] as const).map(([value, label]) =>
+      <button key={value} type="button" aria-pressed={value === scope} disabled={busy} onClick={() => {
+        if (value !== scope) { reads.current.version++; setData(null); setScope(value); }
+      }}>{label}</button>)}</div>
+    {scope === 'conversation' && <SequenceBuilder data={data} conversationId={conversationId} busy={busy} perform={perform} />}
+    {data.sequences.map((sequence) => <details key={sequence.id} open className="material-sequence"><summary>{sequence.title} · {sequence.frames.length}张图片 / {sequence.segments.length}段视频</summary>{sequence.segments.map((segment) => <article key={segment.key} className="material-segment">
+      <strong>{segment.title} · {segment.duration}秒 · {segment.resolution}</strong>
+      <div className="material-video-boundaries"><figure><img alt={`${segment.title}首帧`} src={assetContentUrl(segment.firstFrame.assetId)} /><figcaption>首帧</figcaption></figure><figure><img alt={`${segment.title}尾帧`} src={assetContentUrl(segment.lastFrame.assetId)} /><figcaption>尾帧</figcaption></figure></div>
+      <SegmentPrompt segment={segment} busy={busy}
+        onDraft={() => { void perform(async () => { await draftSequencePrompt(projectId, sequence.id, segment.key, data.revision, operation(`draft:${sequence.id}:${segment.key}:${data.revision}`)); }); }}
+        onReview={(reviewed) => { void perform(async () => { await quoteSequenceSegment(projectId, sequence.id, segment.key, data.revision, operation(JSON.stringify([sequence.id, segment.key, data.revision, reviewed])), reviewed); }); }}
+      />
+    </article>)}</details>)}
     {data.candidates.map((candidate) => <article key={candidate.id} className="material-candidate" data-candidate-id={candidate.id}><strong>{candidate.title}</strong><span className="material-subtle">{candidate.adopted ? '当前已采用' : taskLabels[candidate.status] || candidate.status}{candidate.durationSeconds ? ` · ${candidate.durationSeconds.toFixed(2)}秒` : ''}</span>
       {candidate.status === 'ready' && candidate.assetId && <><video controls playsInline preload="metadata" src={assetContentUrl(candidate.assetId)} /><button type="button" disabled={busy || candidate.adopted} onClick={() => { void perform(() => check(candidate)); }}>{candidate.adopted ? '已采用到目标片段' : '检查并采用此候选'}</button></>}
-      {candidate.status === 'awaiting_confirmation' && <>{candidate.frames.length > 0 && <div className="material-video-boundaries">{candidate.frames.map((frame) => <figure key={frame.type}><img alt={frame.type === 'first_frame' ? '待确认首帧' : '待确认尾帧'} src={assetContentUrl(frame.assetId)} /><figcaption>{frame.type === 'first_frame' ? '首帧' : '尾帧'}</figcaption></figure>)}</div>}<p>{candidate.resolution} · 核对首尾画面后确认生成</p><button type="button" className="material-primary" disabled={busy || candidate.projectRevision !== data.revision} onClick={() => { void perform(async () => { await confirmMediaCandidate(candidate, data.revision); await onGenerationConfirmed(candidate.id); }); }}>确认生成本段视频</button>{candidate.projectRevision !== data.revision && <p>项目已更新，请使用“准备本段视频”重新核对。</p>}</>}
+      {candidate.status === 'awaiting_confirmation' && <>{candidate.frames.length > 0 && <div className="material-video-boundaries">{candidate.frames.map((frame) => <figure key={frame.type}><img alt={frame.type === 'first_frame' ? '待确认首帧' : '待确认尾帧'} src={assetContentUrl(frame.assetId)} /><figcaption>{frame.type === 'first_frame' ? '首帧' : '尾帧'}</figcaption></figure>)}</div>}{candidate.reviewedPrompt && <details><summary>已确认的视频提示词</summary><pre>{candidate.reviewedPrompt}</pre></details>}<p>{candidate.resolution} · 核对首尾画面后确认生成</p><button type="button" className="material-primary" disabled={busy || candidate.projectRevision !== data.revision} onClick={() => { void perform(async () => { await confirmMediaCandidate(candidate, data.revision); await onGenerationConfirmed(candidate.id); }); }}>确认生成本段视频</button>{candidate.projectRevision !== data.revision && <p>项目已更新，请重新核对本段提示词及首尾画面。</p>}</>}
     </article>)}
     {pending.map((item) => <article key={item.id} className="material-review" data-adoption-status={item.status}><strong>{item.targetName} · {item.status === 'ready' ? '等待采用确认' : item.status === 'stale' ? '需要重新检查' : '需要处理素材冲突'}</strong><p>{item.message}</p><p>候选时长 {item.availableSeconds.toFixed(2)} 秒；现有裁切需要覆盖到第 {item.requiredSeconds.toFixed(2)} 秒。</p>{item.status === 'ready' && <button type="button" className="material-primary" disabled={busy} onClick={() => { void perform(async () => { await applyMediaAdoption(projectId, item, operation(`apply:${item.id}`)); }); }}>确认采用，保留现有编辑</button>}<button type="button" disabled={busy} onClick={() => { void perform(async () => { await keepMediaVersion(projectId, item); }); }}>保留当前版本</button>{item.status !== 'ready' && <p>可使用场景时间线或本人Codex调整目标片段，再点击候选的“检查并采用此候选”。</p>}</article>)}
     {!data.publishAllowed && <p role="status">项目仍有待处理的素材冲突，发布检查会阻止通过。</p>}

@@ -238,16 +238,15 @@
 
 .fmv-models {
   display: grid;
-  grid-template-columns: minmax(0, 62fr) minmax(0, 38fr);
-  align-items: start;
-  gap: 18px;
-  max-width: 1440px;
-  margin: 36px auto;
-  padding: 0 clamp(24px, 3.1vw, 44px) 40px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  max-width: 1040px;
+  margin: 28px auto;
+  padding: 0 clamp(16px, 3vw, 32px) 32px;
 }
-.fmv-model-preferences, .fmv-model-directory { grid-column: 1; }
-.fmv-model-services { grid-area: 1 / 2 / span 2; }
-.fmv-models .fmv-panel > h2 { margin-block: 0 12px; }
+.fmv-models .fmv-panel { padding: clamp(16px, 2.5vw, 24px); }
+.fmv-models .fmv-panel > h2 { margin: 0 0 4px; font-size: 20px; }
+.fmv-models .fmv-panel form { gap: 12px; margin-top: 14px; }
 .fmv-model-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
 .fmv-model-default { display: grid; gap: 7px; min-width: 0; color: var(--scene-secondary); font-size: 13px; }
 .fmv-models .fmv-model-default button {
@@ -262,45 +261,41 @@
 .fmv-models .fmv-model-default button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fmv-models .fmv-model-default button svg { flex: none; color: var(--scene-secondary); }
 .fmv-models .fmv-model-preferences .fmv-primary { min-height: 44px; align-self: flex-end; }
+.fmv-model-directory .fmv-model-grid { margin-top: 12px; }
+.fmv-model-directory h3 { color: var(--scene-secondary); font-size: 13px; }
 .fmv-model-grid ul { display: grid; gap: 14px; padding: 12px 0 0; list-style: none; }
 .fmv-model-grid p { margin: 2px 0; }
-.fmv-model-connections { display: grid; gap: 10px; margin: 16px 0; }
-.fmv-model-connection { padding: 0 12px; border: 1px solid var(--scene-border); border-radius: 10px; }
-.fmv-model-connection[open] { padding-bottom: 12px; }
-.fmv-model-connection summary {
-  display: flex;
+.fmv-model-codex { display: inline-block; margin-top: 3px; font-size: 13px; text-underline-offset: 3px; text-decoration: underline !important; }
+.fmv-model-connections { margin: 10px 0 0; }
+.fmv-model-connection { border-top: 1px solid var(--scene-border); }
+.fmv-model-connection-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 11px;
-  min-height: 42px;
-  cursor: pointer;
-  font-weight: 600;
-  list-style: none;
+  gap: 12px;
+  min-height: 53px;
+  padding-block: 6px;
 }
-.fmv-model-connection summary::-webkit-details-marker { display: none; }
-.fmv-model-connection summary::before {
-  width: 7px;
-  height: 7px;
-  margin-inline: 2px;
-  border: solid var(--scene-secondary);
-  border-width: 0 1px 1px 0;
-  transform: rotate(-45deg);
-  flex: none;
-  content: '';
+.fmv-model-connection-row button { min-width: 82px; padding: 7px 11px; font-size: 13px; }
+.fmv-model-connection-editor { padding: 0 0 14px; }
+.fmv-model-connection-editor .fmv-primary { align-self: flex-start; min-height: 40px; }
+.fmv-model-form-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 12px;
+  min-width: 0;
 }
-.fmv-model-connection[open] summary::before { transform: rotate(45deg); }
-.fmv-model-connection[open] > summary { margin-bottom: 12px; }
-.fmv-model-connection > .fmv-settings-link,
-.fmv-model-services > .fmv-settings-link {
+.fmv-model-pricing { margin-top: 16px; }
+.fmv-model-pricing summary { cursor: pointer; color: var(--scene-secondary); font-weight: 600; }
+.fmv-model-pricing form { max-width: 560px; }
+.fmv-model-pricing form button { align-self: flex-start; }
+.fmv-models-back {
   display: inline-flex;
+  justify-self: start;
   align-items: center;
   gap: 8px;
-  min-height: 40px;
-  margin-top: 8px;
-  padding-inline: 12px;
-  border-radius: 8px;
+  min-height: 36px;
 }
-.fmv-model-connection > .fmv-settings-link { border: 1px solid var(--scene-outline); }
-.fmv-model-services .fmv-settings-link:hover { background: var(--scene-raised); }
 .fmv-workspace .fmv-model-check { display: flex; align-items: center; flex-direction: row; gap: 8px; padding: 4px 0; }
 .fmv-workspace .fmv-model-check input { width: auto; min-height: auto; }
 
@@ -316,7 +311,3 @@
   .fmv-model-grid { grid-template-columns: 1fr; }
 }
 
-@media (max-width: 900px) {
-  .fmv-models { grid-template-columns: minmax(0, 1fr); }
-  .fmv-model-services { grid-area: auto; }
-}

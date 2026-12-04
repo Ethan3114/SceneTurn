@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from app.agent_models import AgentRun
 from app.core.errors import AppError
 from app.core.security import decode_secret
+from app.db import poll_worker_database
 from app.image_models import ImageAccount, ImageJob
 from app.models import Asset, Budget, BudgetReservation, new_id
 from app.services.ark import image_request as ark_image_request, seedream_cost_micros, submit_image as submit_ark_image
@@ -26,7 +27,7 @@ from app.services.media import resolve_asset_path
 from app.services.material_references import validate_reference_assets
 from app.services.projects import iso_timestamp, lock_write, payload_digest, record_project_version, require_project, require_scene
 from app.services.object_storage import private_storage
-from app.services.sensetime import IMAGE_RECEIPT_TIMEOUT_SECONDS, MAX_IMAGE_BYTES, MODEL, decode_image, submit_image
+from app.services.sensetime import IMAGE_RECEIPT_TIMEOUT_SECONDS, MAX_IMAGE_BYTES, MODEL, decode_image, rejected_request_diagnostic, submit_image
 from app.services.providers import frozen_key
 
 
@@ -547,6 +548,9 @@ async def _execute_job(job_id, settings, session_factory):
         with session_factory() as session:
             lock_write(session)
             job, _account = _submitted_job(session, job_id, submission)
+            diagnostics = job.request_json.get("providerRejectedAttempts", [])
+            job.request_json = {**job.request_json, "providerRejectedAttempts": [*diagnostics,
+                                rejected_request_diagnostic(response, job.attempt_count)]}
             _finish_failure(session, job, "IMAGE_QUOTA_OR_RATE_LIMIT" if response.status_code in {402, 429} else "IMAGE_PROVIDER_REJECTED",
                 unknown=response.status_code >= 500, quota=response.status_code in {402, 429})
         return
@@ -585,6 +589,11 @@ async def execute_job(job_id, settings, session_factory):
             _finish_failure(session, job, "IMAGE_RESULT_INVALID", unknown=job.status == "submitting")
 
 
+def _claim_next_image(session_factory, settings):
+    with session_factory() as session:
+        return claim_job(session, settings)
+
+
 async def image_worker_loop(settings, session_factory, stop_event):
     with session_factory() as session:
         recover_jobs(session, settings)
@@ -592,8 +601,7 @@ async def image_worker_loop(settings, session_factory, stop_event):
     for identifier in saved:
         await execute_job(identifier, settings, session_factory)
     while not stop_event.is_set():
-        with session_factory() as session:
-            identifier = claim_job(session, settings)
+        identifier = await poll_worker_database(_claim_next_image, session_factory, settings)
         if identifier is None:
             await asyncio.sleep(0.5)
         else:

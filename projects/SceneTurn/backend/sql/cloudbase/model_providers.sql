@@ -34,9 +34,6 @@ BEGIN
             'prices', connection.config_json -> 'prices'
         )),
         'configured', CASE registry.provider_id
-            WHEN 'deepseek' THEN EXISTS (
-                SELECT 1 FROM sceneturn.text_provider_settings WHERE id = 'platform' AND api_key_encrypted <> ''
-            )
             WHEN 'aliyun-wan' THEN EXISTS (
                 SELECT 1 FROM sceneturn.provider_settings WHERE owner_id = p_owner_id::text AND api_key_encrypted <> ''
             )
@@ -45,11 +42,8 @@ BEGIN
         END
     )) INTO v_connections
     FROM (VALUES ('deepseek'), ('aliyun-qwen'), ('sensetime'), ('volcengine-ark'), ('aliyun-wan')) AS registry(provider_id)
-    LEFT JOIN sceneturn.model_provider_connections AS connection ON connection.provider_id = registry.provider_id AND (
-        (registry.provider_id IN ('deepseek', 'aliyun-qwen') AND connection.scope_key = 'platform')
-        OR (registry.provider_id IN ('sensetime', 'volcengine-ark', 'aliyun-wan') AND connection.scope_key = p_owner_id::text
-            AND connection.owner_id = p_owner_id::text)
-    );
+    LEFT JOIN sceneturn.model_provider_connections AS connection ON connection.provider_id = registry.provider_id
+        AND connection.scope_key = p_owner_id::text AND connection.owner_id = p_owner_id::text;
     RETURN jsonb_build_object('connections', v_connections, 'wanWorkspace', v_wan_workspace, 'codexImage', v_codex_image,
         'projectDefaults', v_project.data_json -> 'metadata' -> 'modelDefaults', 'projectRevision', v_project.revision);
 END;
@@ -66,7 +60,7 @@ DECLARE
     v_now double precision;
 BEGIN
     PERFORM sceneturn.require_gateway_access();
-    IF p_provider_id IS NULL OR p_provider_id NOT IN ('aliyun-wan', 'volcengine-ark') THEN
+    IF p_provider_id IS NULL OR p_provider_id NOT IN ('deepseek', 'aliyun-qwen', 'aliyun-wan', 'volcengine-ark') THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'MODEL_PROVIDER_UNSUPPORTED';
     END IF;
     IF p_expected_revision IS NULL OR p_expected_revision < 0 OR p_record_id IS NULL OR
@@ -91,6 +85,9 @@ BEGIN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'MODEL_CONFIGURATION_CONFLICT';
     END IF;
     v_workspace := p_config ->> 'workspaceId';
+    IF p_provider_id = 'aliyun-qwen' AND v_workspace IS NULL THEN
+        RAISE SQLSTATE 'PT422' USING MESSAGE = 'MODEL_WORKSPACE_REQUIRED';
+    END IF;
     v_now := extract(epoch FROM clock_timestamp());
     IF p_provider_id = 'aliyun-wan' AND (p_encrypted_key IS NOT NULL OR p_update_wan_workspace IS TRUE) THEN
         IF v_workspace IS NULL THEN

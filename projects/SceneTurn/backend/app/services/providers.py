@@ -2,12 +2,13 @@ import copy
 import hashlib
 import time
 
+from cryptography.fernet import InvalidToken
 from sqlalchemy import select
 
 from app.core.errors import AppError
 from app.core.security import decode_secret, encode_secret
 from app.image_models import ImageAccount
-from app.models import ProviderSettings, TextProviderSettings
+from app.models import ProviderSettings
 from app.provider_models import ModelProviderConnection
 from app.provider_schemas import ProjectModelDefaults
 from app.services.connections import active_image_connection, require_image_connection
@@ -20,10 +21,6 @@ LEGACY_DEFAULTS = {"text": "deepseek-flash", "image": "sensetime-fast", "video":
 PROVIDER_IDS = ("deepseek", "aliyun-qwen", "sensetime", "volcengine-ark", "aliyun-wan")
 VIDEO_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive")
 SEEDREAM_PIXEL_RANGE = (921600, 4624220)
-
-
-def _is_text_admin(user, settings):
-    return bool(settings.text_admin_email) and user.email.casefold() == settings.text_admin_email.strip().casefold()
 
 
 def _profile(identifier, provider, label, kind, model, **capabilities):
@@ -64,8 +61,11 @@ def profile(identifier, kind=None):
 
 
 def connection(session, owner_id, provider_id):
-    scope = "platform" if provider_id in {"deepseek", "aliyun-qwen"} else owner_id
-    return session.scalar(select(ModelProviderConnection).where(ModelProviderConnection.scope_key == scope, ModelProviderConnection.provider_id == provider_id))
+    return session.scalar(select(ModelProviderConnection).where(
+        ModelProviderConnection.owner_id == owner_id,
+        ModelProviderConnection.scope_key == owner_id,
+        ModelProviderConnection.provider_id == provider_id,
+    ).execution_options(populate_existing=True))
 
 
 def project_defaults(project):
@@ -78,9 +78,6 @@ def normalize_model_defaults(values):
 
 
 def _configured(session, owner_id, provider_id, stored):
-    if provider_id == "deepseek":
-        legacy = session.get(TextProviderSettings, "platform")
-        return bool(legacy and legacy.api_key_encrypted)
     if provider_id == "aliyun-wan":
         legacy = session.get(ProviderSettings, owner_id)
         return bool(legacy and legacy.api_key_encrypted)
@@ -100,21 +97,20 @@ def registry_view(session, user, settings, project_id=None):
             "configured": _configured(session, user.id, provider_id, stored),
         }
     legacy_wan = session.get(ProviderSettings, user.id)
-    return model_registry_response(user, settings, records, wan_workspace=legacy_wan.workspace_id if legacy_wan else None,
+    return model_registry_response(records, wan_workspace=legacy_wan.workspace_id if legacy_wan else None,
         codex_image=project is not None and active_image_connection(session, user.id, project.id) is not None,
         defaults=project_defaults(project) if project else None, revision=project.revision if project else None)
 
 
-def model_registry_response(user, settings, records, *, wan_workspace=None, codex_image=False, defaults=None, revision=None):
+def model_registry_response(records, *, wan_workspace=None, codex_image=False, defaults=None, revision=None):
     connections = []
     for provider_id in PROVIDER_IDS:
         record = records[provider_id]
         config = record["config"]
-        can_manage = provider_id not in {"deepseek", "aliyun-qwen"} or _is_text_admin(user, settings)
         connections.append({"providerId": provider_id, "configured": record["configured"],
-            "revision": record["revision"], "canManage": can_manage,
+            "revision": record["revision"], "canManage": True,
             "region": config.get("region", "cn-beijing"), "workspaceId": config.get("workspaceId", wan_workspace if provider_id == "aliyun-wan" else None),
-            "entitledModelIds": config.get("entitledModelIds", []), "prices": config.get("prices", {}) if can_manage else {}})
+            "entitledModelIds": config.get("entitledModelIds", []), "prices": config.get("prices", {})})
     models = []
     for item in MODEL_PROFILES.values():
         if item["providerId"] == "codex-local":
@@ -127,18 +123,14 @@ def model_registry_response(user, settings, records, *, wan_workspace=None, code
         configured = record["configured"]
         priced = item["providerId"] in {"deepseek", "sensetime", "aliyun-wan"} or item["id"] in config.get("prices", {})
         reason = "请先配置供应商凭据" if not configured else "请核对并保存当前模型开通权益" if not entitled else "请核对并保存当前模型价表" if not priced else None
-        if item["kind"] == "text" and not _is_text_admin(user, settings):
-            reason = "平台文字额度尚未开放，当前仅管理员可使用"
         models.append({**copy.deepcopy(item), "configured": configured, "available": reason is None,
             "unavailableReason": reason, "requiresEntitlement": bool(item["capabilities"].get("requiresEntitlement"))})
     return {"models": models, "connections": connections, "defaults": normalize_model_defaults(defaults), "revision": revision}
 
 
-def validate_provider_fields(user, provider_id, body, settings):
+def validate_provider_fields(provider_id, body):
     if provider_id not in PROVIDER_IDS:
         raise AppError(422, "MODEL_PROVIDER_UNSUPPORTED", "供应商未获支持")
-    if provider_id in {"deepseek", "aliyun-qwen"} and not _is_text_admin(user, settings):
-        raise AppError(403, "TEXT_SETTINGS_FORBIDDEN", "只有平台管理员能够配置文字供应商")
     if body.api_keys is not None and provider_id != "sensetime" or body.api_key is not None and provider_id == "sensetime":
         raise AppError(422, "MODEL_CREDENTIAL_FIELDS_INVALID", "请使用当前供应商对应的凭据输入字段")
     if body.base_url is not None and body.base_url != (ARK_BASE_URL if provider_id == "volcengine-ark" else "https://api.deepseek.com" if provider_id == "deepseek" else "https://token.sensenova.cn/v1" if provider_id == "sensetime" else ""):
@@ -174,24 +166,18 @@ def prepare_provider_configuration(provider_id, body, existing):
 
 
 def update_provider(session, user, provider_id, body, settings):
-    validate_provider_fields(user, provider_id, body, settings)
+    validate_provider_fields(provider_id, body)
     lock_write(session)
     stored = connection(session, user.id, provider_id)
     if body.expected_revision != (stored.revision if stored else 0):
         raise AppError(409, "MODEL_CONFIGURATION_CONFLICT", "供应商配置已有新版本，请重新读取")
     if stored is None:
-        stored = ModelProviderConnection(owner_id=user.id, scope_key="platform" if provider_id in {"deepseek", "aliyun-qwen"} else user.id,
+        stored = ModelProviderConnection(owner_id=user.id, scope_key=user.id,
             provider_id=provider_id, config_json={}, revision=0)
         session.add(stored)
     config, secret = prepare_provider_configuration(provider_id, body, stored.config_json)
     if secret:
         stored.api_key_encrypted = encode_secret(secret, settings)
-    if provider_id == "deepseek" and secret:
-        legacy = session.get(TextProviderSettings, "platform")
-        if legacy is None:
-            legacy = TextProviderSettings(id="platform", admin_owner_id=user.id)
-            session.add(legacy)
-        legacy.api_key_encrypted, legacy.updated_at = stored.api_key_encrypted, time.time()
     if provider_id == "aliyun-wan" and (secret or body.workspace_id is not None):
         if not config.get("workspaceId"):
             raise AppError(422, "MODEL_WORKSPACE_REQUIRED", "视频生成需要北京地域业务空间ID")
@@ -253,23 +239,31 @@ def set_project_defaults(session, project_id, user, body):
 def freeze_selection(session, owner_id, project, kind, identifier=None, *, require_ready=True):
     selected = identifier or project_defaults(project)[kind]
     item = profile(selected, kind)
-    if item["providerId"] in {"deepseek", "sensetime", "aliyun-wan", "codex-local"}:
+    if item["providerId"] in {"sensetime", "aliyun-wan", "codex-local"}:
         return {"profileId": selected, "providerId": item["providerId"], "model": item["model"], "capabilities": item["capabilities"]}
     stored = connection(session, owner_id, item["providerId"])
     if stored is None or not stored.api_key_encrypted:
+        if item["providerId"] == "deepseek":
+            raise AppError(503, "TEXT_NOT_CONFIGURED", "请先配置你的 DeepSeek API Key")
         raise AppError(503, "MODEL_NOT_CONFIGURED", "请先配置所选供应商凭据")
     config = stored.config_json
     if item["capabilities"].get("requiresEntitlement") and selected not in config.get("entitledModelIds", []):
         raise AppError(409, "MODEL_ENTITLEMENT_REQUIRED", "所选账号尚未确认当前模型权益")
     price = config.get("prices", {}).get(selected)
-    if require_ready and price is None:
+    if require_ready and price is None and item["providerId"] != "deepseek":
         raise AppError(409, "MODEL_PRICE_NOT_CONFIGURED", "所选模型价表尚未核实，已停止收费请求")
     return {"profileId": selected, "providerId": item["providerId"], "model": item["model"], "capabilities": item["capabilities"],
         "connectionId": stored.id, "connectionRevision": stored.revision, "workspaceId": config.get("workspaceId"), "region": config.get("region", "cn-beijing"), "price": copy.deepcopy(price)}
 
 
 def frozen_key(session, owner_id, frozen, settings):
-    stored = session.get(ModelProviderConnection, frozen.get("connectionId"))
-    if stored is None or stored.scope_key not in {owner_id, "platform"} or stored.provider_id != frozen["providerId"] or stored.revision != frozen["connectionRevision"]:
+    connection_id = frozen.get("connectionId")
+    stored = session.get(ModelProviderConnection, connection_id, populate_existing=True) if connection_id else None
+    if (stored is None or stored.owner_id != owner_id or stored.scope_key != owner_id
+            or stored.provider_id != frozen.get("providerId") or stored.revision != frozen.get("connectionRevision")
+            or not stored.api_key_encrypted):
         raise AppError(409, "MODEL_CONFIGURATION_CHANGED", "原任务的供应商配置已经变化，请保留原记录并重新确认")
-    return decode_secret(stored.api_key_encrypted, settings)
+    try:
+        return decode_secret(stored.api_key_encrypted, settings)
+    except InvalidToken:
+        raise AppError(409, "MODEL_CONFIGURATION_CHANGED", "当前供应商凭据无法读取，请重新保存个人 API Key 后再提交任务") from None

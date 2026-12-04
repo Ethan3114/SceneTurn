@@ -327,7 +327,11 @@ export default function MaterialChat({ onClose }: { onClose: () => void }) {
         </>}
         {!selectedVideo && <p>{String(task.input.model)} · {task.input.resolution} · {task.input.duration} 秒 · {String(task.input.count)} 个</p>}
         {!selectedVideo && boundaries.success && <div className="material-video-boundaries">{boundaries.data.frames.map((frame) => <figure key={frame.type}><img src={assetContentUrl(frame.assetId)} alt={frame.type === 'first_frame' ? '视频首帧' : '视频尾帧'} /><figcaption>{frame.type === 'first_frame' ? '首帧' : '尾帧'}</figcaption></figure>)}</div>}
-        {!selectedVideo && shot && <details open={awaiting} className="material-execution">
+        {awaiting && typeof task.input.generationPrompt === 'string' && <details open className="material-execution">
+          <summary>本段视频的完整提示词</summary>
+          <p style={{ whiteSpace: 'pre-wrap' }}>{task.input.generationPrompt}</p>
+        </details>}
+        {!selectedVideo && shot && !(awaiting && task.input.generationPrompt) && <details open={awaiting} className="material-execution">
           <summary>{shot.title}</summary>
           <p><strong>动作与互动</strong>　{shot.action}</p>
           <p><strong>运镜</strong>　{shot.camera}</p>

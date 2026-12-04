@@ -25,7 +25,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.models import Budget, Generation
-from app.services.generation import _acquire_lease, _process_one, _worker_generation
+from app.services.generation import _acquire_lease, _process_one, _renew_lease, _worker_generation
 from conftest import FRONTEND_ORIGIN, PRODUCT_ROOT, LiveService, stop_process
 from test_api import create_project, error_code, registered_client, scene_id
 from test_generation_canvas import connection, node, quote, save_canvas, upload_input
@@ -477,6 +477,8 @@ def test_join_parallel_repeated_requests_and_worker_lease_use_one_result(media_s
             worker_a, worker_b = str(uuid.uuid4()), str(uuid.uuid4())
             assert _acquire_lease(factory, worker_a) is True
             assert _acquire_lease(factory, worker_b) is False
+            assert _renew_lease(factory, worker_b) is False
+            assert _renew_lease(factory, worker_a) is True
             lease = sql_rows(media_service, "SELECT lease_owner,lease_expires_at FROM budgets WHERE id='global'")[0]
             assert lease[0] == worker_a and lease[1] > time.time()
             settings = Settings(data_dir=media_service.data_dir, tmp_dir=media_service.directory / "worker-media", worker_enabled=False)
@@ -493,6 +495,27 @@ def test_join_parallel_repeated_requests_and_worker_lease_use_one_result(media_s
         assert repeated.status_code == 201 and repeated.json()["generation"] == ready
         assert sql_rows(media_service, "SELECT COUNT(*) FROM assets WHERE generation_id=?", (generation_id,)) == [(1,)]
         assert budget(media_service) == (0, 0)
+
+
+def test_local_workers_keep_http_responsive_during_sqlite_contention(media_service, joining_media):
+    media_service.stop()
+    media_service.start(worker_enabled=True)
+    with closing(registered_client(media_service)[0]) as client:
+        envelope, _ = join_setup(client, joining_media)
+        with closing(sqlite3.connect(media_service.data_dir / "sceneturn.sqlite3")) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            time.sleep(1.2)
+            assert client.get("/health", timeout=1.5).status_code == 200
+            time.sleep(10)
+            assert client.get("/health", timeout=1.5).status_code == 200
+            writer.rollback()
+        job = perform_join(client, envelope, join_request(envelope))
+        assert job.status_code == 201, job.text
+        ready = wait_ready(client, job.json()["generation"]["id"])
+        zero_cost(ready)
+        media_service.stop()
+        media_service.start(worker_enabled=True)
+        assert client.get(f"/generations/{ready['id']}").json()["generation"]["status"] == "ready"
 
 
 @pytest.mark.parametrize("status", ["submission_unknown", "query_interrupted", "submitting"])

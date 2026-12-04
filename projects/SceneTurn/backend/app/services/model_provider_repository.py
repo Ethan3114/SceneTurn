@@ -55,16 +55,19 @@ class CloudBaseModelProviderRepository:
 
     def registry(self, user: UserView, project_id: str | None = None) -> dict:
         value = self.read(user.id, project_id)
-        return model_registry_response(user, self.settings, {identifier: record.model_dump() for identifier, record in value.connections.items()},
+        result = model_registry_response({identifier: record.model_dump() for identifier, record in value.connections.items()},
             wan_workspace=value.wan_workspace, codex_image=value.codex_image, defaults=value.project_defaults, revision=value.project_revision)
+        qwen = next(model for model in result["models"] if model["id"] == "qwen-flash")
+        qwen.update(available=False, unavailableReason="当前 CloudBase 部署的文字生成支持 DeepSeek Flash")
+        return result
 
     def project_defaults(self, user: UserView, project_id: str) -> dict:
         snapshot = self.read(user.id, project_id)
         return {"defaults": normalize_model_defaults(snapshot.project_defaults), "revision": snapshot.project_revision}
 
     def update(self, user: UserView, provider_id: ProviderId, body: ModelProviderUpdate) -> dict:
-        validate_provider_fields(user, provider_id, body, self.settings)
-        if provider_id not in {"aliyun-wan", "volcengine-ark"}:
+        validate_provider_fields(provider_id, body)
+        if provider_id == "sensetime":
             raise AppError(503, "MODEL_PROVIDER_GATEWAY_UNAVAILABLE", "当前供应商的配置服务尚未连接")
         snapshot = self.read(user.id)
         previous = snapshot.connections[provider_id]

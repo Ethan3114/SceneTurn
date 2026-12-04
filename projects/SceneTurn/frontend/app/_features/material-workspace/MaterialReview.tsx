@@ -64,7 +64,10 @@ export default function MaterialReview({ value }: { value: MaterialConversation 
         <button type="button" disabled={busy || !review.canConfirm} onClick={() => setAnswers({ ...answers, [item.id]: item.suggestedAnswer })}>采用建议</button>
       </div>}
     </div>)}
-    {review.status === 'pending' && (review.imageCount > 0 || review.reusedImages.length > 0) && <div><p>确认后新生成 {review.imageCount} 张图片。</p>{review.imageCount > 0 && <ul>{review.images.map((image, index) => <li key={index}>{image.label} · {image.width} × {image.height}{image.model ? ` · ${image.model}` : ''}</li>)}</ul>}
+    {review.status === 'pending' && (review.imageCount > 0 || review.reusedImages.length > 0) && <div><p>确认后新生成 {review.imageCount} 张图片。</p>{review.imageCount > 0 && <ul>{review.images.map((image, index) => <li key={index}>
+      {image.label} · {image.width} × {image.height}{image.model ? ` · ${image.model}` : ''}
+      {image.generationPrompt && <details><summary>查看完整图片提示词</summary><p style={{ whiteSpace: 'pre-wrap' }}>{image.generationPrompt}</p></details>}
+    </li>)}</ul>}
       {review.usesProjectQuota && <p className="material-subtle">确认后将使用项目生成额度。</p>}
     </div>}
     {review.reusedImages.length > 0 && <div><p>复用 {review.reusedImages.length} 张原图：</p><div className="material-video-boundaries">{review.reusedImages.map((image) => <figure key={image.frameKey}>

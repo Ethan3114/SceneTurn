@@ -25,7 +25,7 @@ def text_rpc_database(transfer_rpc_database, request):
     admin, _, _ = transfer_rpc_database
     sql_path = PRODUCT_ROOT / "backend" / "sql" / "cloudbase"
     with admin.begin() as connection:
-        for filename in ("projects.sql", "text_generation.sql"):
+        for filename in ("projects.sql", "model_providers.sql", "text_generation.sql"):
             connection.exec_driver_sql((sql_path / filename).read_text(), execution_options={"no_parameters": True})
 
     def cleanup():
@@ -34,7 +34,8 @@ def text_rpc_database(transfer_rpc_database, request):
                 SELECT pg_get_function_identity_arguments(p.oid), p.proname
                 FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
                 WHERE n.nspname = 'public' AND (starts_with(p.proname, 'sceneturn_text_')
-                    OR starts_with(p.proname, 'sceneturn_project_') OR starts_with(p.proname, 'sceneturn_projects_'))
+                    OR starts_with(p.proname, 'sceneturn_project_') OR starts_with(p.proname, 'sceneturn_projects_')
+                    OR starts_with(p.proname, 'sceneturn_model_'))
             """).all()
             for arguments, name in own_rpc:
                 connection.exec_driver_sql(f"DROP FUNCTION public.{name}({arguments})")
@@ -51,23 +52,35 @@ def test_real_flash_rpc_reservation_claim_settlement_and_canvas_adoption(text_rp
         other_owner = neighbor.post("/auth/register", json={"email": f"neighbor-{uuid.uuid4().hex}@example.com",
             "password": secrets.token_urlsafe(24)}).json()["user"]["id"]
         project = create_project(client)
+        other_project = create_project(neighbor)
         scene = scene_id(project)
         source = node(str(uuid.uuid4()), "text", "输入", content="晨雾中的旅人")
         output = node(str(uuid.uuid4()), "text", "结果")
         revision = save_canvas(client, project, [source, output], [])["revision"]
     project_id = project["project"]["id"]
-    encoded = encode_secret(secrets.token_urlsafe(32), Settings(_env_file=None, master_key=Fernet.generate_key().decode()))
-    settings_sql = text("SELECT public.sceneturn_text_settings(:owner, :email, :key)")
-    with pytest.raises(DBAPIError) as forbidden:
-        with rpc_transaction() as connection:
-            connection.execute(settings_sql, {"owner": other_owner, "email": email, "key": encoded})
-    assert forbidden.value.orig.sqlstate == "PT403"
+    settings = Settings(_env_file=None, master_key=Fernet.generate_key().decode())
+    encoded = encode_secret(secrets.token_urlsafe(32), settings)
+    other_encoded = encode_secret(secrets.token_urlsafe(32), settings)
+    settings_sql = text("""SELECT public.sceneturn_model_owner_update(
+        :owner, :configuration, 'deepseek', :revision, '{"region":"cn-beijing"}'::jsonb, :key, false)""")
+    prepare = text("SELECT public.sceneturn_text_prepare(:owner,:project,:scene)")
+    parameters = {"owner": owner, "project": project_id, "scene": scene}
+    configuration = str(uuid.uuid4())
     with rpc_transaction() as connection:
-        config = connection.execute(settings_sql, {"owner": owner, "email": email, "key": encoded}).scalar_one()
-        assert config["canManage"] and config["configured"]
-        context = connection.execute(text("SELECT public.sceneturn_text_prepare(:owner,:project,:scene)"),
-            {"owner": owner, "project": project_id, "scene": scene}).scalar_one()
-        assert context["providerRevision"] == config["revision"] and context["revision"] == revision
+        assert connection.execute(settings_sql, {"owner": other_owner, "configuration": str(uuid.uuid4()), "revision": 0, "key": other_encoded}).scalar_one() == 1
+    with pytest.raises(DBAPIError) as missing:
+        with rpc_transaction() as connection:
+            connection.execute(prepare, parameters)
+    assert missing.value.orig.sqlstate == "PT503"
+    with pytest.raises(DBAPIError) as foreign_project:
+        with rpc_transaction() as connection:
+            connection.execute(prepare, {**parameters, "owner": other_owner})
+    assert foreign_project.value.orig.sqlstate == "PT404"
+    with rpc_transaction() as connection:
+        assert connection.execute(settings_sql, {"owner": owner, "configuration": configuration, "revision": 0, "key": encoded}).scalar_one() == 1
+        context = connection.execute(prepare, parameters).scalar_one()
+        assert context["providerConnectionId"] == configuration and context["providerConnectionRevision"] == 1
+        assert context["revision"] == revision
         _, source_digest, composition = _compose(context, {"sourceNodeId": source["id"], "outputNodeId": output["id"],
             "prompt": "晨雾中的旅人", "task": "text"})
         assert composition["prompt"] == "晨雾中的旅人"
@@ -79,7 +92,7 @@ def test_real_flash_rpc_reservation_claim_settlement_and_canvas_adoption(text_rp
     messages = [{"role": "system", "content": task_instructions("text")}, {"role": "user", "content": command}]
     args = {"owner": owner, "project": project_id, "job": str(uuid.uuid4()), "scene": scene, "source": source["id"], "output": output["id"],
         "operation": str(uuid.uuid4()), "revision": revision, "payload": payload_digest(messages), "source_digest": source_digest,
-        "provider_revision": config["revision"], "frozen": json.dumps({**composition, "messages": messages, "maxTokens": 64}),
+        "provider_revision": context["providerRevision"], "frozen": json.dumps({**composition, "messages": messages, "maxTokens": 64}),
         "marker": str(uuid.uuid4()), "due": epoch_milliseconds() + 45_000}
     replay = text("SELECT public.sceneturn_text_replay(:owner,:project,:operation,:payload)")
     with pytest.raises(DBAPIError) as expired:
@@ -99,14 +112,16 @@ def test_real_flash_rpc_reservation_claim_settlement_and_canvas_adoption(text_rp
             connection.execute(text("SELECT public.sceneturn_text_read(:owner, :job)"), {"owner": other_owner, "job": args["job"]})
     assert foreign.value.orig.sqlstate == "PT404"
 
-    claim = text("SELECT public.sceneturn_text_claim(:job, :worker, :marker, :due, :immediate, :recovery, :recovery_due, 65, 'peak', :email)")
+    claim = text("SELECT public.sceneturn_text_claim(:job, :worker, :marker, :due, :immediate, :recovery, :recovery_due, 65, 'peak')")
     worker = str(uuid.uuid4())
     claim_args = {"job": args["job"], "worker": worker, "marker": args["marker"], "due": args["due"],
-        "immediate": False, "recovery": str(uuid.uuid4()), "recovery_due": epoch_milliseconds() + 95_000, "email": email}
+        "immediate": False, "recovery": str(uuid.uuid4()), "recovery_due": epoch_milliseconds() + 95_000}
     with rpc_transaction() as connection:
         assert connection.execute(claim, claim_args).scalar_one()["state"] == "early"
         claimed = connection.execute(claim, {**claim_args, "immediate": True}).scalar_one()
         assert claimed["state"] == "claimed" and claimed["job"]["model"] == "deepseek-flash"
+        if claimed["apiKeyEncrypted"] != encoded:
+            pytest.fail("任务读取的凭据不属于发起用户")
         assert connection.execute(claim, {**claim_args, "immediate": True}).scalar_one()["state"] == "stale"
     second = {**args, "job": str(uuid.uuid4()), "operation": str(uuid.uuid4()), "marker": str(uuid.uuid4())}
     with rpc_transaction() as connection:
@@ -135,8 +150,14 @@ def test_real_flash_rpc_reservation_claim_settlement_and_canvas_adoption(text_rp
         assert connection.execute(finish, completion).scalar_one()["state"] == "lease_lost"
         usage = connection.execute(text("SELECT public.sceneturn_text_usage(:owner, :project)"), args).scalar_one()
         assert usage["totalTokens"] == 5 and usage["costMicros"] == 21 and len(usage["entries"]) == 1
+        other_usage = connection.execute(text("SELECT public.sceneturn_text_usage(:owner, :project)"),
+            {"owner": other_owner, "project": other_project["project"]["id"]}).scalar_one()
+        assert other_usage["totalTokens"] == 0 and other_usage["entries"] == []
         assert connection.execute(replay, args).scalar_one()["applied_revision"] == revision + 1
     with admin.connect() as connection:
+        assert connection.execute(text("SELECT text_spent_micros FROM sceneturn.budgets WHERE id = :budget"),
+            {"budget": f"txt:{owner}"}).scalar_one() == 21
+        assert connection.execute(text("SELECT text_spent_micros FROM sceneturn.budgets WHERE id = 'global'")).scalar_one() == 0
         row = connection.execute(text("""SELECT value #>> '{metadata,content}' FROM sceneturn.canvases
             CROSS JOIN LATERAL json_array_elements(data_json -> 'nodes') WHERE project_id = :project AND value ->> 'id' = :output"""), args).scalar_one()
         assert row == content

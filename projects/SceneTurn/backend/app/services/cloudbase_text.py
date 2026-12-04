@@ -8,14 +8,15 @@ from cryptography.fernet import InvalidToken
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.core.security import decode_secret, encode_secret
+from app.core.security import decode_secret
 from app.models import TextGeneration, User
 from app.services.cloudbase_database import call_cloudbase_rpc
 from app.services.deployment_queue import DeploymentQueueError, DispatchMarker, epoch_milliseconds
 from app.services.generation import _canvas_composition_snapshot, digest
-from app.services.prompts.text import PROMPT_VERSION
-from app.services.text_generation import parse_text_completion, require_text_admin, text_instruction, text_quality_issues, text_view
-from app.services.text_provider import MODEL, TextProviderFailure, complete_text, current_price, price_catalog
+from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, video_prompt_mode
+from app.services.prompts.text import text_prompt_version
+from app.services.text_generation import parse_text_completion, text_instruction, text_quality_issues, text_view
+from app.services.text_provider import MODEL, TextProviderFailure, complete_text, current_price
 from app.services.transfer_dispatch import transfer_queue
 
 
@@ -39,8 +40,7 @@ def _job_view(row: dict) -> dict:
 
 def _compose(context: dict, payload: dict) -> tuple[dict, str, dict]:
     return _canvas_composition_snapshot(context["canvas"], payload["sourceNodeId"], payload["prompt"], payload["outputNodeId"],
-        ready_videos=context["videoResources"], historical_sources=context["historicalSources"], generation_mode="text",
-        output_type="text", text_image_input=payload["task"] == "translate")
+        ready_videos=context["videoResources"], historical_sources=context["historicalSources"], **composition_options(payload))
 
 
 class CloudBaseTextRepository:
@@ -75,14 +75,7 @@ class CloudBaseTextRepository:
         if obsolete := result.get("obsolete"):
             self._remove(DispatchMarker(obsolete["dueMs"], "text", UUID(obsolete["jobId"]), UUID(obsolete["revision"])))
 
-    def provider_settings(self, owner_id: str, key: str | None = None) -> dict:
-        stored = self._call("settings", p_actor_id=owner_id, p_admin_email=self.settings.text_admin_email,
-            p_encrypted_key=encode_secret(key, self.settings) if key else None)
-        return {"configured": stored["configured"], "provider": "deepseek", "model": MODEL, "prices": price_catalog(),
-            "billingPolicyConfigured": False, "canManage": stored["canManage"]}
-
     def accept(self, user: User, project_id: str, payload: dict) -> tuple[dict, DispatchMarker | None]:
-        require_text_admin(user, self.settings)
         project_id = _identifier(project_id, project=True)
         if payload.get("modelProfileId") is None:
             payload = {key: value for key, value in payload.items() if key != "modelProfileId"}
@@ -100,10 +93,13 @@ class CloudBaseTextRepository:
         if maximum > self.settings.text_max_output_tokens:
             raise AppError(422, "TEXT_OUTPUT_LIMIT", "本次输出Token上限超过平台配置")
         source, source_digest, composition = _compose(context, payload)
-        instruction = text_instruction(payload["task"], source)
-        message = payload["prompt"] if payload["task"] == "translate" else composition["prompt"]
+        freeze_prompt_review(payload, source, composition)
+        image_count = sum(item["type"] == "image" for item in composition["inputs"])
+        instruction = text_instruction(payload["task"], source, payload["prompt"], image_count, video_prompt_mode(payload))
+        message = model_input(payload, source, composition, 0)
         messages = [{"role": "system", "content": instruction}, {"role": "user", "content": message}]
-        frozen = {**composition, "request": payload, "messages": messages, "maxTokens": maximum, "promptVersion": PROMPT_VERSION}
+        frozen = {**composition, "request": payload, "messages": messages, "maxTokens": maximum,
+                  "promptVersion": text_prompt_version(payload["task"], source)}
         marker = self._publish(uuid4(), _ACCEPT_WINDOW_MS)
         try:
             result = self._call("accept", p_actor_id=user.id, p_project_id=project_id, p_job_id=str(marker.job_id),
@@ -151,8 +147,7 @@ class CloudBaseTextRepository:
         recovery = self._publish(marker.job_id, lease_seconds * 1000 + _RECOVERY_BUFFER_MS)
         result = self._call("claim", p_job_id=str(marker.job_id), p_worker_id=worker_id, p_marker_revision=str(marker.revision),
             p_marker_due_ms=marker.due_ms, p_immediate=immediate, p_recovery_revision=str(recovery.revision),
-            p_recovery_due_ms=recovery.due_ms, p_lease_seconds=lease_seconds, p_price_band=current_price(time.time())["band"],
-            p_admin_email=self.settings.text_admin_email)
+            p_recovery_due_ms=recovery.due_ms, p_lease_seconds=lease_seconds, p_price_band=current_price(time.time())["band"])
         if result["state"] == "claimed":
             self._remove(marker)
             return result
@@ -172,7 +167,9 @@ class CloudBaseTextRepository:
     def _unchanged(self, job: dict) -> bool:
         data = job["input_json"]
         context = self._prepare(job["owner_id"], job["project_id"], job["scene_id"])
-        if context["revision"] != job["project_revision"] or context["providerRevision"] != data["providerRevision"]:
+        snapshot = data["textProviderSnapshot"]
+        if (context["revision"] != job["project_revision"] or context["providerConnectionId"] != snapshot["connectionId"]
+                or context["providerConnectionRevision"] != snapshot["connectionRevision"]):
             return False
         _, source_digest, _ = _compose(context, data["request"])
         return source_digest == job["source_digest"]
@@ -222,7 +219,7 @@ class CloudBaseTextRepository:
             await asyncio.to_thread(self._finish, job["id"], worker_id, "unknown",
                 error=("TEXT_SUBMISSION_UNKNOWN", "文本请求结果待核实，费用预留继续保留"))
             return
-        result, output, error = parse_text_completion(job["task"], inputs["sourcePrompt"], response)
+        result, output, error = parse_text_completion(job["task"], inputs["sourcePrompt"], response, inputs)
         usage = response.usage.model_dump()
         if result is not None and (issues := text_quality_issues(job["task"], result)):
             usage["qualityIssues"] = issues

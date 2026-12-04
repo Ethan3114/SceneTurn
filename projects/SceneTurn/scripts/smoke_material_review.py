@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import secrets
@@ -15,17 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.core.config import Settings
-from app.core.security import decode_secret
-from app.models import BudgetReservation, TextProviderSettings
+from app.models import BudgetReservation
 from app.services.projects import lock_write
-from app.services.text_generation import _reserve
+from app.services.text_generation import reserve_text_budget
 from app.services.text_provider import MODEL
 from agent_smoke_evidence import digest, register_agent_evidence, write_private_json
 from smoke_agents import accounting, call_records, database_snapshot, reconcile, response_json, stop_pending_runs
-from smoke_text import start_service, stop_service
+from smoke_text import personal_deepseek, start_service, stop_service
 
 
 def main():
+    parser = argparse.ArgumentParser(description="使用指定账号的个人 DeepSeek API Key 验证素材人工确认与重启恢复")
+    parser.add_argument("--email", required=True, help="本机已保存个人 DeepSeek API Key 的账号邮箱")
+    args = parser.parse_args()
     os.environ["SCENETURN_TEXT_MAX_OUTPUT_TOKENS"] = "32768"
     os.environ["SCENETURN_TEXT_TIMEOUT"] = "600"
     settings = Settings(data_dir=ROOT / "data")
@@ -33,17 +36,14 @@ def main():
     identity = str(uuid.uuid4())
     directory = ROOT / ".intermediate/agent-smoke" / identity
     data = directory / "data"
-    directory.mkdir(parents=True, mode=0o700)
     with Session(engine) as session:
-        provider = session.get(TextProviderSettings, "platform")
-        if not provider or not provider.api_key_encrypted:
-            raise ValueError("DeepSeek Flash尚未配置")
-        key = decode_secret(provider.api_key_encrypted, settings)
-        session.commit()
         lock_write(session)
-        _reserve(session, 10000000, settings)
+        owner, key = personal_deepseek(session, args.email, settings)
+        budget_id = reserve_text_budget(session, 10000000, settings, owner.id)
+        directory.mkdir(parents=True, mode=0o700)
         session.add(BudgetReservation(id=identity, purpose="real-agent-smoke", reserved_micros=10000000,
-            cost_micros=0, status="reserved", details_json={"isolatedData": str(data), "workspace": "materials", "expectedStatus": "waiting_confirmation"}))
+            cost_micros=0, status="reserved", details_json={"isolatedData": str(data), "workspace": "materials",
+                "expectedStatus": "waiting_confirmation", "textBudgetId": budget_id}))
         session.commit()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -54,7 +54,7 @@ def main():
     print(json.dumps({"verificationId": identity, "expectedStatus": "waiting_confirmation", "model": MODEL}), flush=True)
     with (directory / "service.log").open("w", encoding="utf-8") as log:
         try:
-            process = start_service(data, email, port, log)
+            process = start_service(data, "", port, log)
             with httpx.Client(base_url=f"http://127.0.0.1:{port}/api/v1", headers={"Origin": "http://127.0.0.1:3210"}, timeout=30, trust_env=False) as client:
                 response_json(client.post("/auth/register", json={"email": email, "password": password}))
                 response_json(client.put("/settings/text", json={"provider": "deepseek", "model": MODEL, "apiKey": key}))
@@ -89,7 +89,7 @@ def main():
                 write_private_json(directory / "before-restart.json", value)
                 snapshot_hash = digest(database_snapshot(data))
                 stop_service(process)
-                process = start_service(data, email, port, log)
+                process = start_service(data, "", port, log)
                 after_pid = process.pid
                 restored = response_json(client.get(f"{path}/{value['id']}"))["conversation"]
                 assert restored == value and before_pid != after_pid and digest(database_snapshot(data)) == snapshot_hash

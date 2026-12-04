@@ -47,14 +47,14 @@ async function connectNodes(page: Page, from: string, to: string) {
   await page.mouse.move(end.x + end.width / 2, end.y + end.height / 2, { steps: 12 }); await page.mouse.up();
 }
 
-test('独立卡片编辑分镜，图片规格与文字计费状态保存后可恢复', async ({ page }) => {
+test('独立卡片编辑分镜，图片规格保存后可恢复，旧文字设置通往我的 API', async ({ page }) => {
   let paidRequests = 0;
   page.on('request', (request) => { if (request.method() === 'POST' && (/\/generations\/[^/]+\/confirm$/.test(new URL(request.url()).pathname) || new URL(request.url()).pathname.endsWith('/text-generations'))) paidRequests++; });
   const projectId = await createProject(page, '节点内功能分类验证');
   const script = await addCanvasNode(page, 'script');
   const scriptId = await script.getAttribute('data-node-id');
   await expect(script.getByTestId('text-generation-start')).toBeDisabled();
-  await expect(script.getByTestId('text-service-status')).toContainText(/尚未配置|尚未开放/);
+  await expect(script.getByTestId('text-service-status')).toContainText(/配置.*(凭据|文字服务 API)/);
   await script.getByRole('button', { name: '自己编写分镜脚本' }).click();
   const table = page.getByTestId('canvas-script-table');
   await table.getByLabel('镜头 1 名称').fill('清晨树林');
@@ -99,7 +99,10 @@ test('独立卡片编辑分镜，图片规格与文字计费状态保存后可�
   await views.getByRole('button', { name: '工作流' }).click();
   await expect(restored).toBeVisible();
   await page.goto('/zh-CN/settings/text');
-  await expect(page.getByTestId('text-settings-status')).toBeVisible(); await expect(page.getByTestId('text-api-key')).toHaveCount(0);
+  await expect(page).toHaveURL(/\/settings\/models\?provider=deepseek$/);
+  await expect(page.getByTestId('text-settings-status')).toBeVisible();
+  await expect(page.getByTestId('text-api-key')).toBeVisible();
+  await expect(page.getByTestId('text-api-key')).toHaveValue('');
   await expect(page.getByTestId('text-price-table')).toHaveCount(0);
   expect(paidRequests).toBe(0);
 });

@@ -28,8 +28,8 @@ export default function TextSettingsPage() {
     {settings?.canManage ? <form onSubmit={(event) => { void submit(event); }}>
     <label>模型<input data-testid="text-model" value="deepseek-flash" readOnly /></label>
     <label>API Key<input data-testid="text-api-key" type="password" autoComplete="new-password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} required /></label>
-    <p className="fmv-muted">平台凭据加密保存在服务端，保存后输入框清空。文字生成调用真实 API，在任务中展示输入、输出与缓存 Token 用量。</p>
+    <p className="fmv-muted">你的 API Key 加密保存在服务端，保存后输入框清空。任务会显示输入、输出与缓存 Token 用量。</p>
     {error && <p className="fmv-error" role="alert">{error}</p>}{saved && <p className="fmv-success" role="status">文字配置已安全保存。</p>}
     <button className="fmv-primary" data-testid="text-settings-save" disabled={busy}>{busy ? '正在保存…' : '保存文字生成配置'}</button>
-  </form> : <p data-testid="text-admin-only">文字服务由平台管理员配置。</p>}{error && !settings?.canManage && <p className="fmv-error" role="alert">{error}</p>}</section></main></WorkspaceShell>;
+  </form> : null}{error && !settings?.canManage && <p className="fmv-error" role="alert">{error}</p>}</section></main></WorkspaceShell>;
 }

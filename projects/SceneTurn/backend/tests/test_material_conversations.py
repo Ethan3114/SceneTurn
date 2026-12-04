@@ -1,5 +1,10 @@
 import hashlib
+import os
+import secrets
+import subprocess
+import sys
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -7,7 +12,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.tools.project_tools import MATERIAL_ROLES, allowed_tools
-from app.core.config import Settings, sqlite_database_path
+from app.core.config import LEGACY_SETTINGS_PREFIX, SETTINGS_PREFIX, Settings, sqlite_database_path
 from app.services.agent_provider import MATERIAL_NATIVE_AGENT_PROTOCOL, agent_request_body, agent_tools, provider_endpoint
 from app.agent_models import AgentCall, AgentRun, AgentStep
 from app.models import Project
@@ -15,6 +20,7 @@ from app.material_models import MaterialConversation, MaterialMessage
 from app.material_schemas import MaterialSend, MaterialView
 from app.services.materials import view
 from app.tools.project_tools import PatchArtifactArguments, _patch_artifact, require_canvas
+from conftest import PRODUCT_ROOT
 from test_api import create_project, error_code, registered_client, scene_id
 
 
@@ -50,6 +56,22 @@ def test_material_conversation_is_isolated_by_owner_and_scene(materials, live_se
     outsider.close()
     missing = path.replace(scene_id(project), "missing-scene")
     assert error_code(client.get(missing), 404) == "SCENE_NOT_FOUND"
+
+
+def test_material_generation_starts_only_with_the_signed_in_accounts_key(materials, live_service):
+    client, project, path = materials
+    with closing(registered_client(live_service)[0]) as neighbor:
+        assert neighbor.put("/settings/text", json={"apiKey": secrets.token_urlsafe(24)}).status_code == 200
+        value = client.post(path, json={"operationId": str(uuid.uuid4())}).json()["conversation"]
+        messages = f"{path}/{value['id']}/messages"
+        body = {"operationId": str(uuid.uuid4()), "expectedRevision": project["revision"], "content": "为开场编写剧本"}
+        assert error_code(client.post(messages, json=body), 503) == "TEXT_NOT_CONFIGURED"
+        assert client.get(f"{path}/{value['id']}").json()["conversation"]["messages"] == []
+        assert client.put("/settings/text", json={"apiKey": secrets.token_urlsafe(24)}).status_code == 200
+        result = client.post(messages, json=body)
+        assert result.status_code == 202, result.text
+        conversation = result.json()["conversation"]
+        assert conversation["capabilities"]["text"] is True and len(conversation["messages"]) == 1
 
 
 def test_user_material_message_preserves_verbatim_json():
@@ -118,9 +140,14 @@ def test_consecutive_material_patch_uses_actual_complete_saved_receipt():
     assert hashlib.sha256(database.read_bytes()).hexdigest() == before
 
 
-def test_actual_two_turn_conversation_displays_latest_output_and_keeps_prior_artifacts():
-    database = sqlite_database_path(Path(__file__).resolve().parents[2] / ".intermediate/agent-smoke/84f354fc-6605-4a56-8c81-2569712d2899/data")
-    before = hashlib.sha256(database.read_bytes()).hexdigest()
+def test_actual_two_turn_conversation_displays_latest_output_and_keeps_prior_artifacts(writable_snapshot):
+    source = sqlite_database_path(PRODUCT_ROOT / ".intermediate/agent-smoke/84f354fc-6605-4a56-8c81-2569712d2899/data")
+    before = hashlib.sha256(source.read_bytes()).hexdigest()
+    database = writable_snapshot(source)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith((SETTINGS_PREFIX, LEGACY_SETTINGS_PREFIX))}
+    environment.update(SCENETURN_DATA_DIR=str(database.parent), SCENETURN_TMP_DIR=str(database.parent),
+        SCENETURN_WORKER_ENABLED="false", TMPDIR=str(database.parent))
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=PRODUCT_ROOT / "backend", env=environment, check=True)
     engine = create_engine(f"sqlite:///{database.resolve().as_uri()}?mode=ro&uri=true")
     with Session(engine) as session:
         conversation = session.scalar(select(MaterialConversation))
@@ -139,4 +166,4 @@ def test_actual_two_turn_conversation_displays_latest_output_and_keeps_prior_art
         assert len([node for node in canvas.data_json["nodes"] if node["type"] != "agent"]) == 2
         assert any(node["metadata"]["creativeArtifact"]["role"] == "writer" for node in canvas.data_json["nodes"])
     engine.dispose()
-    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == before

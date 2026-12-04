@@ -44,7 +44,7 @@ def prepare(email, directory):
         canvas = session.scalar(select(Canvas).where(Canvas.project_id == project.id))
         run = create_run(session, project.id, user, RunCreate(operation_id=str(uuid.uuid4()), expected_revision=project.revision,
             scene_id=canvas.scene_id, workspace="materials", role="director", executor="platform", delivery_mode="professional",
-            goal="四张静物图片真实队列验证：" + "、".join(LABELS), limits={"maxSteps": 1, "maxTokens": 32768, "maxCostMicros": 10000000}), Settings(text_admin_email=email), commit=False)
+            goal="四张静物图片真实队列验证：" + "、".join(LABELS), limits={"maxSteps": 1, "maxTokens": 32768, "maxCostMicros": 10000000}), Settings(), commit=False)
         run.status = "waiting_confirmation"
         run.limits_json = {**run.limits_json, "materialContext": {"requireHumanReview": True, "scope": "current_round"},
             "imageValidation": {"confirmedBy": "user_conversation", "model": "sensenova-u1.5-fast", "count": 4, "width": 2048, "height": 1152}}

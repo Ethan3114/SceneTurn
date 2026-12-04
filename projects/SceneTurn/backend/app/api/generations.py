@@ -23,6 +23,8 @@ router = APIRouter(tags=["generations"])
 
 
 class GenerationQuote(WireModel):
+    reviewed_prompt_task_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reviewed_prompt: str | None = Field(default=None, min_length=1, max_length=20000)
     model_profile_id: str | None = Field(default=None, min_length=1, max_length=100)
     scene_id: str = Field(min_length=1, max_length=100)
     source_node_id: str = Field(min_length=1, max_length=100)
@@ -136,7 +138,7 @@ def require_video_worker():
 
 @router.post("/projects/{project_id}/generations/quote", response_model=GenerationResult, status_code=201)
 def quote(project_id: str, body: GenerationQuote, user: User = Depends(current_user), session: Session = Depends(get_db)):
-    generation = quote_generation(session, project_id, user.id, body.model_dump(by_alias=True), require_video_worker())
+    generation = quote_generation(session, project_id, user.id, body.model_dump(by_alias=True), require_video_worker(), canvas_request=True)
     return {"generation": visible_generation(session, generation)}
 
 

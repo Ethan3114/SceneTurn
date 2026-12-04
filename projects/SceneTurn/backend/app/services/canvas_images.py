@@ -9,6 +9,8 @@ from app.models import Canvas
 from app.services.ark import seedream_cost_micros, seedream_image_size
 from app.services.connections import require_image_connection
 from app.services.generation import _canvas_composition
+from app.services.prompt_review import apply_reviewed_prompt
+from app.services.prompts.creative_skills import CANVAS_IMAGE_TASKS
 from app.services.material_references import validate_reference_assets
 from app.services.projects import get_operation, iso_timestamp, lock_write, payload_digest, require_project, require_revision, save_operation
 from app.services.providers import MODEL_PROFILES, freeze_selection, profile, project_defaults
@@ -32,6 +34,8 @@ JOB_MESSAGES = {
 def _job_view(job):
     request = job.request_json
     return {"id": job.id, "sceneId": job.scene_id, "sourceNodeId": job.node_id,
+        **({"referenceAssets": request["referenceAssets"]} if "referenceAssets" in request else {}),
+        **({"reviewedPrompt": request["prompt"]} if request["canvas"].get("reviewedPromptTaskId") else {}),
         "outputNodeId": request["canvas"]["outputNodeId"], "modelProfileId": request["modelProfile"]["profileId"], "model": request["modelProfile"]["model"],
         "status": job.status, "width": request["width"], "height": request["height"], "assetId": job.asset_id, "errorCode": job.error_code,
         "errorMessage": JOB_MESSAGES.get(job.error_code, "图片任务遇到问题，请检查模型设置和参考素材") if job.error_code else None,
@@ -80,7 +84,7 @@ def _composition(session, project, scene_id, source_node_id, output_node_id, raw
     identifiers = [item.get("storageKey") for item in composition["inputs"] if item["type"] == "image"]
     if any(not identifier for identifier in identifiers):
         raise AppError(422, "CANVAS_IMAGE_REFERENCE_UNREGISTERED", "请先将参考图片导入当前项目素材")
-    return composition, identifiers, output
+    return source, composition, identifiers, output
 
 
 def _parameters(model_profile_id, width, height):
@@ -119,8 +123,10 @@ def create_job(session, owner_id, project_id, body, settings):
         return _job_view(_job(session, owner_id, project_id, replay["jobId"]))
     require_revision(project, body["expectedRevision"])
     _parameters(body["modelProfileId"], body["width"], body["height"])
-    composition, identifiers, output = _composition(session, project, body["sceneId"], body["sourceNodeId"], body["outputNodeId"], body["prompt"],
+    source, composition, identifiers, output = _composition(session, project, body["sceneId"], body["sourceNodeId"], body["outputNodeId"], body["prompt"],
         body["modelProfileId"], body["width"], body["height"])
+    apply_reviewed_prompt(session, project, body["sceneId"], source, composition, body, "image_prompt",
+        require_draft=source.get("metadata", {}).get("dramaTask") in CANVAS_IMAGE_TASKS)
     if body["referenceAssetIds"] is not None and identifiers != body["referenceAssetIds"]:
         raise AppError(409, "CANVAS_IMAGE_REFERENCES_CHANGED", "画布参考图片与已保存的连线或提示词不一致")
     references = validate_reference_assets(session, project, identifiers, settings)
@@ -131,7 +137,8 @@ def create_job(session, owner_id, project_id, body, settings):
         label=output.get("title", "").strip()[:150] or "图片结果", reference_asset_ids=identifiers,
         request_json={"prompt": composition["prompt"], "width": body["width"], "height": body["height"], "modelProfile": selection,
             "referenceAssets": references, "codexConnectionId": connection_id,
-            "canvas": {"outputNodeId": body["outputNodeId"], "rawPrompt": body["prompt"]}})
+            "canvas": {"outputNodeId": body["outputNodeId"], "rawPrompt": body["prompt"],
+                **({"reviewedPromptTaskId": body["reviewedPromptTaskId"]} if body.get("reviewedPromptTaskId") else {})}})
     session.add(job)
     session.flush()
     save_operation(session, owner_id, project_id, body["operationId"], "canvas.image.create", body, {"jobId": job.id})
@@ -151,8 +158,11 @@ def confirm_job(session, owner_id, project_id, identifier, body, settings):
     require_revision(project, body["expectedRevision"])
     stored = job.request_json
     output_id = stored["canvas"]["outputNodeId"]
-    composition, identifiers, _ = _composition(session, project, job.scene_id, job.node_id, output_id, stored["canvas"]["rawPrompt"],
+    source, composition, identifiers, _ = _composition(session, project, job.scene_id, job.node_id, output_id, stored["canvas"]["rawPrompt"],
         stored["modelProfile"]["profileId"], stored["width"], stored["height"])
+    if stored["canvas"].get("reviewedPromptTaskId"):
+        apply_reviewed_prompt(session, project, job.scene_id, source, composition,
+            {**stored["canvas"], "reviewedPrompt": stored["prompt"]}, "image_prompt")
     if payload_digest(composition) != job.artifact_hash:
         raise AppError(409, "CANVAS_IMAGE_INPUT_CHANGED", "已保存的画布输入发生变化，请重新创建图片任务")
     validate_reference_assets(session, project, identifiers, settings, stored["referenceAssets"])

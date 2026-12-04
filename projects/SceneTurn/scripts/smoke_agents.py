@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ import httpx
 import jsonpatch
 from jsonpointer import resolve_pointer
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 
@@ -30,17 +31,16 @@ from app.agent_schemas import AgentDecision, RunLimits
 from app.agent_models import AgentRun
 from app.core.config import Settings, sqlite_database_path
 from app.core.errors import AppError
-from app.core.security import decode_secret
-from app.models import Budget, BudgetReservation, TextProviderSettings
+from app.models import BudgetReservation
 from app.services.projects import lock_write
 from app.services.agent import stop_run
-from app.services.agent_provider import DEFAULT_AGENT_PROTOCOL, JSON_AGENT_PROTOCOL, THINKING_JSON_AGENT_PROTOCOL, SUPPORTED_PLATFORM_PROTOCOLS, agent_business_tools, agent_request_body, agent_response_schema, agent_tools, decode_platform_message, is_json_protocol, provider_endpoint, strict_schema
+from app.services.agent_provider import DEFAULT_AGENT_PROTOCOL, JSON_AGENT_PROTOCOL, THINKING_JSON_AGENT_PROTOCOL, THINKING_JSON_PROTOCOLS, SUPPORTED_PLATFORM_PROTOCOLS, agent_business_tools, agent_request_body, agent_response_schema, agent_tools, decode_platform_message, is_json_protocol, provider_endpoint, resolve_tool_catalog_version, strict_schema
 from app.creative_artifacts import ARTIFACT_CONTRACT_VERSION, SUPPORTED_ARTIFACT_CONTRACT_VERSIONS, artifact_arguments_schema, image_prompt_items, render_artifact, validate_artifact
-from app.services.text_generation import _reserve
+from app.services.text_generation import reserve_text_budget
 from app.services.text_provider import MODEL, Usage, cost_micros, current_price, model_aliases
-from app.tools.project_tools import LEGACY_TOOL_CATALOG_VERSION, TOOL_CATALOG_VERSION
+from app.tools.project_tools import LEGACY_TOOL_CATALOG_VERSION, MATERIAL_CATALOG_VERSIONS, MATERIAL_ROLES, TOOL_CATALOG_VERSION
 from agent_smoke_evidence import AgentCallEvidence, digest, load_agent_evidence, register_agent_evidence, write_private_json
-from smoke_text import start_service, stop_service, within_product
+from smoke_text import personal_deepseek, reconcile_budget, start_service, stop_service, verify_text_budget, within_product
 
 
 ROLES = {
@@ -109,14 +109,23 @@ def accounting(data: Path) -> dict:
     if not database.exists():
         return {"spentMicros": 0, "reservedMicros": 0, "calls": []}
     with read_database(data) as connection:
-        budget = connection.execute("SELECT * FROM budgets WHERE id = 'global'").fetchone()
+        budgets = {row["id"]: row for row in connection.execute("SELECT * FROM budgets")}
         reservations = [dict(row) for row in connection.execute("SELECT * FROM budget_reservations ORDER BY id")]
         calls = [dict(row) for row in connection.execute("SELECT * FROM agent_calls ORDER BY created_at, id")]
         if any(row["purpose"] != "agent-model" for row in reservations):
             raise ValueError("隔离验收出现预期以外的预算操作")
         spent = sum(row["cost_micros"] for row in reservations)
         reserved = sum(row["reserved_micros"] for row in reservations)
-        if budget is None or budget["spent_cents"] != 0 or budget["reserved_cents"] != 0 or (budget["text_spent_micros"], budget["text_reserved_micros"]) != (spent, reserved):
+        totals = defaultdict(lambda: [0, 0])
+        for row in reservations:
+            budget_id = json.loads(row["details_json"]).get("textBudgetId", "global")
+            totals[budget_id][0] += row["cost_micros"]
+            totals[budget_id][1] += row["reserved_micros"]
+        if "global" not in budgets or totals.keys() - budgets.keys() or any(
+            budget["spent_cents"] or budget["reserved_cents"] or
+            [budget["text_spent_micros"], budget["text_reserved_micros"]] != totals[budget_id]
+            for budget_id, budget in budgets.items()
+        ):
             raise ValueError("隔离Agent预算与实际调用预留不一致")
         if spent != sum(call["cost_micros"] or 0 for call in calls):
             raise ValueError("隔离Agent调用与实际费用账目不一致")
@@ -139,12 +148,7 @@ def reconcile(source_engine, data: Path, verification_id: str) -> dict:
         status = "unknown" if remaining else "settled"
         if additional == 0 and reservation.reserved_micros == remaining and reservation.status == status and reservation.details_json.get("actualCalls") == actual["calls"]:
             return {"verificationId": verification_id, **actual}
-        changed = session.execute(update(Budget).where(Budget.id == "global", Budget.text_reserved_micros >= reservation.reserved_micros).values(
-            text_reserved_micros=Budget.text_reserved_micros - reservation.reserved_micros + remaining,
-            text_spent_micros=Budget.text_spent_micros + additional,
-        ))
-        if changed.rowcount != 1:
-            raise ValueError("主预算中的Agent验证结算发生冲突")
+        reconcile_budget(session, reservation, additional, remaining)
         reservation.cost_micros, reservation.reserved_micros = actual["spentMicros"], remaining
         reservation.status, reservation.updated_at = status, time.time()
         reservation.details_json = {**reservation.details_json, "actualCalls": actual["calls"], "reconciledAt": utc(time.time())}
@@ -679,17 +683,15 @@ def verify_existing(verification_id: str) -> dict:
     if calls != proof["calls"] or accounting(data) != proof["accounting"]:
         raise ValueError("已有实际调用、原始时间或费用记录发生变化")
     source = within_product(Path(proof["providerDataDirectory"]))
-    with read_database(source) as connection:
-        reservation = connection.execute("SELECT * FROM budget_reservations WHERE id=? AND purpose='real-agent-smoke'", (verification_id,)).fetchone()
-        budget = connection.execute("SELECT * FROM budgets WHERE id='global'").fetchone()
-        recorded = connection.execute("SELECT COALESCE(SUM(cost_micros),0) FROM budget_reservations").fetchone()[0]
-        ledger = connection.execute("SELECT COALESCE(SUM(cost_micros),0) FROM text_usage_ledger").fetchone()[0]
-        pending = connection.execute("SELECT COALESCE(SUM(reserved_micros),0) FROM budget_reservations").fetchone()[0]
-        pending_text = connection.execute("SELECT COALESCE(SUM(reserved_cost_micros),0) FROM text_generations").fetchone()[0]
-        if reservation is None or reservation["cost_micros"] != proof["accounting"]["spentMicros"] or reservation["reserved_micros"] != proof["accounting"]["reservedMicros"]:
+    source_engine = create_engine(f"sqlite:///{sqlite_database_path(source).as_uri()}?mode=ro&uri=true")
+    with Session(source_engine) as session:
+        reservation = session.get(BudgetReservation, verification_id)
+        if (reservation is None or reservation.purpose != "real-agent-smoke"
+                or reservation.cost_micros != proof["accounting"]["spentMicros"]
+                or reservation.reserved_micros != proof["accounting"]["reservedMicros"]):
             raise ValueError("主预算与原Agent验证的实际结算不一致")
-        if budget is None or budget["text_spent_micros"] != recorded + ledger or budget["text_reserved_micros"] != pending + pending_text:
-            raise ValueError("主预算与所有已发生费用及未结预留不守恒")
+        verify_text_budget(session, reservation.details_json.get("textBudgetId", "global"))
+    source_engine.dispose()
     registry = load_agent_evidence()
     if any(not any(entry["callId"] == call["callId"] for entry in registry["records"]) for call in calls):
         raise ValueError("原实际调用缺少正式登记")
@@ -868,6 +870,7 @@ def load_revision_inputs(verification_id: str, feedback_path: Path, selected_rol
 def main() -> None:
     parser = argparse.ArgumentParser(description="通过真实DeepSeek Flash、项目记忆和write_artifact验证九角色专业交付，每角色最高10元、主预算最高预留90元；实际重启后自动登记阶段2-2证据")
     parser.add_argument("--provider-data", type=Path, default=ROOT / "data")
+    parser.add_argument("--email", help="发起真实验证时使用的本机账号邮箱，需已保存个人 DeepSeek API Key")
     parser.add_argument("--timeout", type=float, default=1800, help="每个真实角色任务等待秒数")
     parser.add_argument("--roles", nargs="+", choices=list(ROLES), help="仅验证指定角色的协议兼容性；默认验证全部九角色，阶段验收需要九角色齐备")
     parser.add_argument("--revision-from", help="以完整核验通过的独立角色、九角色或关联修订证明作为反馈修订来源，新建独立项目和证明")
@@ -877,6 +880,8 @@ def main() -> None:
     parser.add_argument("--recover-run", help="恢复已结束验证的费用和失败证据登记，不提交模型请求")
     parser.add_argument("--check-contracts", action="store_true", help="只检查九角色Schema、输出Token限制和预算，不读取凭据或调用模型")
     arguments = parser.parse_args()
+    if not any((arguments.check_contracts, arguments.verify_run, arguments.recover_run)) and not arguments.email:
+        parser.error("发起真实验证必须提供 --email")
     selected_roles = arguments.roles if arguments.roles is not None else list(ROLES)
     if len(selected_roles) != len(set(selected_roles)):
         parser.error("同一角色不能重复验证")
@@ -908,15 +913,16 @@ def main() -> None:
         protocol_schemas = {}
         for protocol in sorted(SUPPORTED_PLATFORM_PROTOCOLS):
             profile = {}
-            catalog_version = TOOL_CATALOG_VERSION if is_json_protocol(protocol) else LEGACY_TOOL_CATALOG_VERSION
-            tools = {role: {phase: agent_tools(role, planning, protocol=protocol, catalog_version=catalog_version) for phase, planning in (("planning", True), ("execution", False))} for role in selected_roles}
-            business_tools = {role: {phase: agent_business_tools(role, planning, catalog_version=catalog_version) for phase, planning in (("planning", True), ("execution", False))} for role in selected_roles}
+            catalog_version = resolve_tool_catalog_version(protocol)
+            protocol_roles = [role for role in selected_roles if catalog_version not in MATERIAL_CATALOG_VERSIONS or role in MATERIAL_ROLES]
+            tools = {role: {phase: agent_tools(role, planning, protocol=protocol, catalog_version=catalog_version) for phase, planning in (("planning", True), ("execution", False))} for role in protocol_roles}
+            business_tools = {role: {phase: agent_business_tools(role, planning, catalog_version=catalog_version) for phase, planning in (("planning", True), ("execution", False))} for role in protocol_roles}
             responses = {phase: agent_response_schema(planning, protocol=protocol) for phase, planning in (("planning", True), ("execution", False))}
             if is_json_protocol(protocol):
                 body = agent_request_body([{"role": "system", "content": "返回有效json对象"}, {"role": "user", "content": "检查请求配置"}], limits.max_tokens, [], True, settings, protocol=protocol, model=MODEL, catalog_version=catalog_version)
                 if body["model"] != MODEL or any(definitions for phases in tools.values() for definitions in phases.values()) or "tools" in body or body.get("response_format") != {"type": "json_object"} or body.get("tool_choice") != "none":
                     raise ValueError("JSON角色请求未正确配置官方JSON Output与原生函数禁用规则")
-                if protocol == THINKING_JSON_AGENT_PROTOCOL:
+                if protocol in THINKING_JSON_PROTOCOLS:
                     if body.get("thinking") != {"type": "enabled"} or body.get("reasoning_effort") != "high" or "temperature" in body:
                         raise ValueError("新JSON协议缺少冻结的思考模式与high推理设置")
                 elif protocol == JSON_AGENT_PROTOCOL:
@@ -925,7 +931,7 @@ def main() -> None:
                 else:
                     raise ValueError("当前JSON协议缺少明确的参数核验要求")
                 profile = {"thinking": body["thinking"], "reasoningEffort": body.get("reasoning_effort"), "temperature": body.get("temperature")}
-            protocol_schemas[protocol] = {"rolePhaseCount": len(selected_roles) * 2, "toolCatalogVersion": catalog_version, "toolsSha256": digest(tools), "businessToolsSha256": digest(business_tools), "responseSchemasSha256": digest(responses), "providerEndpoint": provider_endpoint(protocol), **profile}
+            protocol_schemas[protocol] = {"rolePhaseCount": len(protocol_roles) * 2, "toolCatalogVersion": catalog_version, "toolsSha256": digest(tools), "businessToolsSha256": digest(business_tools), "responseSchemasSha256": digest(responses), "providerEndpoint": provider_endpoint(protocol), **profile}
         print(json.dumps({"roleCount": len(selected_roles), "selectedRoles": selected_roles, "fullStageSelection": full_stage_selection,
             "stageRequiredRoleCount": len(ROLES), "maxOutputTokens": limits.max_tokens, "maxCostMicrosPerRole": limits.max_cost_micros,
             "maxTotalCostMicros": maximum_micros, "professionalModel": MODEL, "ordinaryTextModel": MODEL,
@@ -997,30 +1003,26 @@ def main() -> None:
         raise ValueError("专业角色验收需要服务端允许32768输出Token")
     source = within_product(arguments.provider_data)
     if not sqlite_database_path(source).is_file():
-        raise ValueError("请先在本产品安全设置保存真实DeepSeek配置")
+        raise ValueError("指定数据目录没有本机 SceneTurn 数据库")
     environment = {**os.environ, "SCENETURN_DATA_DIR": str(source)}
     subprocess.run([str(ROOT / "backend" / ".venv" / "bin" / "python"), "-m", "alembic", "upgrade", "head"], cwd=ROOT / "backend", env=environment, check=True, capture_output=True)
     settings = Settings(data_dir=source)
     source_engine = create_engine(settings.database_url, connect_args={"timeout": 10})
-    with Session(source_engine) as session:
-        provider = session.get(TextProviderSettings, "platform")
-        if provider is None or not provider.api_key_encrypted:
-            raise ValueError("真实平台DeepSeek配置缺失，本次未发送模型请求")
-        secret = decode_secret(provider.api_key_encrypted, settings)
     verification_id = str(uuid.uuid4())
     directory = ROOT / ".intermediate" / "agent-smoke" / verification_id
-    directory.mkdir(parents=True, mode=0o700)
     data = directory / "data"
-    if revision_lineage is not None:
-        write_private_json(directory / "revision-feedback.json", revision_lineage["feedback"])
     with Session(source_engine) as session:
         lock_write(session)
-        _reserve(session, maximum_micros, settings)
+        owner, secret = personal_deepseek(session, arguments.email, settings)
+        budget_id = reserve_text_budget(session, maximum_micros, settings, owner.id)
+        directory.mkdir(parents=True, mode=0o700)
+        if revision_lineage is not None:
+            write_private_json(directory / "revision-feedback.json", revision_lineage["feedback"])
         session.add(BudgetReservation(id=verification_id, purpose="real-agent-smoke", reserved_micros=maximum_micros, cost_micros=0, status="reserved",
-            details_json={"isolatedData": str(data), "roles": selected_roles, "limits": RUN_LIMITS,
+            details_json={"isolatedData": str(data), "roles": selected_roles, "limits": RUN_LIMITS, "textBudgetId": budget_id,
                 **({"revisionLineage": revision_lineage} if revision_lineage is not None else {})}))
         session.commit()
-    admin, password = f"agent-smoke-{uuid.uuid4().hex}@example.com", secrets.token_urlsafe(24)
+    email, password = f"agent-smoke-{uuid.uuid4().hex}@example.com", secrets.token_urlsafe(24)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -1029,9 +1031,9 @@ def main() -> None:
     before_pid, after_pid, snapshot_sha = None, None, None
     with (directory / "service.log").open("w", encoding="utf-8") as log:
         try:
-            process = start_service(data, admin, port, log)
+            process = start_service(data, "", port, log)
             with httpx.Client(base_url=f"http://127.0.0.1:{port}/api/v1", headers={"Origin": "http://127.0.0.1:3210"}, timeout=20, trust_env=False) as client:
-                response_json(client.post("/auth/register", json={"email": admin, "password": password}))
+                response_json(client.post("/auth/register", json={"email": email, "password": password}))
                 response_json(client.put("/settings/text", json={"provider": "deepseek", "model": MODEL, "apiKey": secret}))
                 del secret
                 for role in selected_roles:
@@ -1055,7 +1057,7 @@ def main() -> None:
                 stop_service(process)
                 if process.poll() is None:
                     raise ValueError("隔离服务尚未实际停止")
-                process = start_service(data, admin, port, log)
+                process = start_service(data, "", port, log)
                 after_pid = process.pid
                 if before_pid == after_pid:
                     raise ValueError("隔离服务没有实际更换进程")

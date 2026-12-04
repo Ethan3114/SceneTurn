@@ -16,6 +16,8 @@ router = APIRouter(tags=["canvas-images"])
 
 
 class CanvasImageCreate(WireModel):
+    reviewed_prompt_task_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reviewed_prompt: str | None = Field(default=None, min_length=1, max_length=20000)
     operation_id: str = Field(min_length=1, max_length=100)
     expected_revision: int = Field(ge=1)
     scene_id: str = Field(min_length=1, max_length=100)
@@ -36,7 +38,11 @@ class CanvasImageConfirm(WireModel):
 
 @router.post("/projects/{project_id}/canvas-image-jobs", status_code=201)
 def create(project_id: str, body: CanvasImageCreate, user: User = Depends(current_user), session: Session = Depends(get_db)):
-    return {"job": canvas_images.create_job(session, user.id, project_id, body.model_dump(by_alias=True), get_settings())}
+    payload = body.model_dump(by_alias=True)
+    for key in ("reviewedPromptTaskId", "reviewedPrompt"):
+        if payload[key] is None:
+            del payload[key]
+    return {"job": canvas_images.create_job(session, user.id, project_id, payload, get_settings())}
 
 
 @router.get("/projects/{project_id}/canvas-image-jobs")

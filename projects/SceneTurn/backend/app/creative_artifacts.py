@@ -421,6 +421,7 @@ class VideoMotionPrompt(ArtifactModel):
 
     def generation_text(self) -> str:
         return "\n\n".join((
+            "@图片1作为首帧。@图片2作为尾帧。",
             f"【动作与互动】\n{self.action_timeline}",
             f"【运镜】\n{self.camera_movement}",
             "【连续性】\n" + "\n".join(self.continuity_constraints),

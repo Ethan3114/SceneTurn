@@ -80,6 +80,7 @@ export type CanvasNodeMetadata = {
     imageWatermark?: string;
     promptExtend?: string;
     pendingResult?: boolean;
+    promptDraftFor?: string;
     outputNodeId?: string;
     inlineResultOf?: string;
     plotSpawnOf?: string;

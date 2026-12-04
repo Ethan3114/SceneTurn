@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from smoke import ComposedInput, GenerationBinding, validate_canvas_binding
@@ -24,11 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.core.config import sqlite_database_path
-from app.models import Asset, Budget, BudgetReservation, Canvas, Generation, Operation, Project, ProjectVersion, TextGeneration, TextUsageLedger, User
-from app.services.generation import _compose_prompt, _node_metadata, _resource_input, digest
-from app.services.prompts.text import LEGACY_PROFESSIONAL_PROMPT_VERSION, PROMPT_VERSION
-from app.services.text_generation import _format_result
-from app.services.text_provider import MODEL, RESULTS, Usage, cost_micros, current_price, task_instructions
+from app.models import Asset, Canvas, Generation, Operation, Project, ProjectVersion, TextGeneration, TextUsageLedger, User
+from app.services.generation import _canvas_composition_snapshot, _compose_prompt, _historical_result_sources, _node_metadata, _resource_input, digest
+from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, video_prompt_mode
+from app.services.prompts.text import CHARACTER_SHEET_PROMPT_VERSION, LEGACY_PROFESSIONAL_PROMPT_VERSION, PROMPT_VERSION, VIDEO_PROMPT_VERSION, text_prompt_version
+from app.services.text_generation import _format_result, text_instruction
+from app.services.text_provider import MODEL, RESULTS, Usage, cost_micros, current_price
+from smoke_text import verify_text_budget
 
 
 # 这些哈希对应已保存的真实旧请求及其完整输出契约。
@@ -40,6 +42,56 @@ LEGACY_TEXT_PROMPT_CONTRACTS = {
             "priceVersion": "deepseek-flash-2026-11-13",
         },
     },
+}
+PROFESSIONAL_SYSTEM_DIGESTS = {
+    "text": "380eff2b5cdce75d69f4beafa42448f1c3971a5c6fc353279a07e08ee25ee191",
+    "translate": "c1197f382982366a0034032df5e5aa206562a9b1f5232c76b4e34c0eeb75fe19",
+    "summary": "33bb81174219f3280707607f60c42dc893b321d9b74a231f9988619a9df52db7",
+    "character": "9597989912fb1d6a75526578078b0b7266e4b49937eea9efdb5112f91bc61445",
+    "prop": "45701b6ed69bbdca8e23f709e04749e067c2987e42bbb7c9c9c2e9b26e4c4c76",
+    "scene": "99ce0c447dfd5ddd1c088becbef6d13b3613ff04ad0deb3619d0759e4171859d",
+    "plot": "82a83e333fd2d1afb877035760b84633db4cf3a4aafdf24ab3dcb625f38b4634",
+    "shot": "ad0008438949ce86f873f38f5d8863fa7cfa0d8b818a7c330638e4365691d596",
+}
+MATERIAL_PREVIEW_VERSION = "sceneturn-text-2026-12-03-material-skills"
+PREVIOUS_CHARACTER_SHEET_VERSION = "sceneturn-text-2026-12-04-character-sheet-age"
+CANVAS_PROMPT_VERSIONS = {PROMPT_VERSION, CHARACTER_SHEET_PROMPT_VERSION, PREVIOUS_CHARACTER_SHEET_VERSION,
+                          VIDEO_PROMPT_VERSION, MATERIAL_PREVIEW_VERSION}
+MATERIAL_PREVIEW_SYSTEM_DIGESTS = {
+    "image_prompt": "cb2a27f1769628380eff433d1172085d64115de80543da17a8e893e452f678c1",
+    "video_prompt": "2463368322c7576aa3eb2104be4623b89b3a001ce62df72fec2ce44d38dd3021",
+}
+EARLY_CHARACTER_IMAGE_DIGEST = "a31a31399a514892bb66d8c0baf396aba767d99fe0da2f7eb5a53b9438e2aa94"
+# 同一旧版本下各角色请求的系统正文。参考图数量到两张时启用多参考规则。
+PREVIOUS_CHARACTER_SYSTEM_DIGESTS = {
+    ("character", 0): {"f471f97e4a9f2472174ebd83b0a72797319c6922faa2a7181726ac3ab663d2cf"},
+    ("character", 1): {"85d46dad9449d5f1348c9108e2704d1c86eb03ad102f7ef88386ec1a00269115"},
+    ("character", 2): {"bcab30fe64f62d058acebe6341cbadd3da4745e00661cefba24398d290f3404c"},
+    ("image_prompt", 0): {"118431109518236c1c1f9207cd5900f5b9231b11b579fdcf03c30dbf8464d83e",
+                          EARLY_CHARACTER_IMAGE_DIGEST},
+    ("image_prompt", 1): {"ec9f7885098a0491641ed4b791ba79eafac20206651022d05a4f22b9e0a08c4c",
+                          EARLY_CHARACTER_IMAGE_DIGEST,
+                          "cc8329ba42a081e1fca5e711dbc8c3d9d1b351809a29931ab6fdda8c368008f9"},
+    ("image_prompt", 2): {"43a319898dd436cffc8c0db5178561d79b705721299d064f779c4e8a56149408"},
+}
+CHARACTER_AGE_SYSTEM_DIGESTS = {
+    ("character", 0): "daad29806a0c5465ea02b1db31e9cceaf148da8a199a563e2e822cd7de011957",
+    ("character", 1): "27f5d48ed006b364ff595cf5bdaab74ffed3e7ff59d286b77b7f5a4341a1e427",
+    ("character", 2): "c7b0e6b8ddc7f8e034a24215e898f592222e9a6792646d3bc69e17f933d860ca",
+    ("image_prompt", 0): "f8f0fd3032ec784214460536c40a1ad5218448612ba533a6a98410b4fe540ddd",
+    ("image_prompt", 1): "4f8bd46bd0192066586b4d14e482466a4c0513baa443c28cbdb1c19c608c1fa1",
+    ("image_prompt", 2): "d126b8c85e17672d47d845e4ac9c01df023147869452766e7119b5abd8eb0577",
+}
+# 历史首尾帧任务实际冻结过四份导演规则，其他模式按原发布内容校验。
+PREVIOUS_VIDEO_SYSTEM_DIGESTS = {
+    "text": {"732b0bb4f80b57c0f81fc1df1cf7c502f68b380ff0b8ce388f1b1da364a8f86c"},
+    "frames": {"55b93b572aad403abdc35517083184bc82ed84c7170cdeafa2a7f8de840db9bc",
+               "1bf27e330ea237ecad33e1b5b7238c8bbf44a0692862bd61e0f0b66126521c75",
+               "5059a8472d1d1df42983e4693717887af14efe5e6a2514e7b020105dcf02f0af",
+               "d5b7244b4ad7a6182b14509a49c51db55e35d80d4e96df00b75c3bccd1791b1d"},
+    "reference": {"27cc4e13364c242d06e6ee3a2f03337c6e58f9e615e3a1d8bf065a74bc062c5b"},
+    "edit": {"918c01494062789ac61cc2c38d86f8cb25bed69ee76daba36a3e8fdd936d562b"},
+    "extend": {"7755de12a081471a955b6978f84ee9bbb147778a9cf2d6efbe98fe289e2a89fa"},
 }
 
 
@@ -67,25 +119,76 @@ def fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def verify_text_prompt_contract(task: str, frozen: dict) -> None:
+def material_preview_input(task: str, frozen: dict, source: dict) -> str:
+    references = frozen.get("videoPromptAssets")
+    if references is None:
+        references = [{"reference": item["label"], "title": item["title"]} for item in frozen["inputs"] if item["type"] == "image"]
+    parts = [frozen["prompt"]]
+    if references:
+        parts.append("本次按实际投递顺序分配的素材。reference 是成片提示词使用的编号，title 是用户提供的名称。\n"
+                     + json.dumps(references, ensure_ascii=False))
+    count = len(frozen.get("imageReferences", []))
+    parts.append(f"本次文字模型收到 {count} 张可查看的图片，未收到视频和音频文件。"
+                 "未提供的画面和声音细节只按用户描述编写。画布标签【文本N】指向创作资料，请把其中相关内容写进正文。")
+    seconds = source.get("metadata", {}).get("seconds")
+    if task == "video_prompt" and str(seconds).isdigit() and 1 <= int(seconds) <= 30:
+        parts.append(f"当前画布中本段时长为 {seconds} 秒，供安排动作密度。")
+    return "\n\n".join(parts)
+
+
+def verify_text_prompt_contract(task: str, frozen: dict, source: dict | None = None) -> None:
     if frozen["maxAttempts"] != 1:
         raise ValueError("真实文本请求缺少已固定的调用次数上限")
     version = frozen["promptVersion"]
-    if version in {PROMPT_VERSION, LEGACY_PROFESSIONAL_PROMPT_VERSION}:
-        instruction = task_instructions(task)
+    messages = frozen["messages"]
+    if not isinstance(messages, list) or len(messages) != 2 or not isinstance(messages[0], dict) or not isinstance(messages[0].get("content"), str):
+        raise ValueError("真实文本任务缺少完整的冻结模型输入")
+    instruction = messages[0]["content"]
+    user_content = frozen["prompt"]
+    if version in CANVAS_PROMPT_VERSIONS:
+        if source is None:
+            raise ValueError("验收当前文本任务需要冻结版本的来源节点")
+        request = frozen["request"]
+        reference_count = sum(item["type"] == "image" for item in frozen["inputs"])
+        if version != MATERIAL_PREVIEW_VERSION:
+            user_content = model_input(request, source, frozen, len(frozen.get("imageReferences", [])),
+                                       apply_current_material_guidance=version in {VIDEO_PROMPT_VERSION, CHARACTER_SHEET_PROMPT_VERSION})
+            current_version = text_prompt_version(task, source)
+            system_digest = hashlib.sha256(instruction.encode()).hexdigest()
+            if version == current_version:
+                instruction = text_instruction(task, source, request["prompt"], reference_count, video_prompt_mode(request))
+            elif version == PREVIOUS_CHARACTER_SHEET_VERSION and current_version == CHARACTER_SHEET_PROMPT_VERSION:
+                if system_digest != CHARACTER_AGE_SYSTEM_DIGESTS[(task, min(reference_count, 2))]:
+                    raise ValueError("角色提示词与原年龄和版式规则不一致")
+            elif version == PROMPT_VERSION and task == "video_prompt":
+                if system_digest not in PREVIOUS_VIDEO_SYSTEM_DIGESTS.get(video_prompt_mode(request), set()):
+                    raise ValueError("视频提示词与该模式的历史规则不一致")
+            elif version == PROMPT_VERSION and current_version == CHARACTER_SHEET_PROMPT_VERSION:
+                expected = PREVIOUS_CHARACTER_SYSTEM_DIGESTS[(task, min(reference_count, 2))]
+                if system_digest not in expected:
+                    raise ValueError("角色提示词与该版本的已知契约不一致")
+                if system_digest == EARLY_CHARACTER_IMAGE_DIGEST:
+                    user_content = material_preview_input(task, frozen, source)
+            else:
+                raise ValueError("提示词版本与画布任务类型不一致")
+        else:
+            user_content = material_preview_input(task, frozen, source)
+            if hashlib.sha256(instruction.encode()).hexdigest() != MATERIAL_PREVIEW_SYSTEM_DIGESTS.get(task):
+                raise ValueError("真实素材提示词与该版本的已知契约不一致")
+    elif version in {"sceneturn-text-2026-11-13-professional", LEGACY_PROFESSIONAL_PROMPT_VERSION}:
+        if hashlib.sha256(instruction.encode()).hexdigest() != PROFESSIONAL_SYSTEM_DIGESTS.get(task):
+            raise ValueError("真实文本提示词与该版本的专业任务契约不一致")
+        if task == "translate":
+            user_content = frozen["request"]["prompt"]
     else:
         contract = LEGACY_TEXT_PROMPT_CONTRACTS.get(version, {}).get(task)
         if contract is None:
             raise ValueError("真实文本请求的提示词版本或任务没有已知历史契约")
-        messages = frozen["messages"]
-        if not isinstance(messages, list) or len(messages) != 2 or not isinstance(messages[0], dict) or not isinstance(messages[0].get("content"), str):
-            raise ValueError("真实文本任务缺少完整的冻结模型输入")
-        instruction = messages[0]["content"]
         if hashlib.sha256(instruction.encode()).hexdigest() != contract["systemSha256"]:
             raise ValueError("真实旧文本请求的系统提示词与已知历史契约不一致")
         if fingerprint(RESULTS[task].model_json_schema()) != contract["resultSchemaSha256"] or frozen["price"]["version"] != contract["priceVersion"]:
             raise ValueError("真实旧文本请求的结果结构或价表版本与已知历史契约不一致")
-    if frozen["messages"] != [{"role": "system", "content": instruction}, {"role": "user", "content": frozen["prompt"]}]:
+    if messages != [{"role": "system", "content": instruction}, {"role": "user", "content": user_content}]:
         raise ValueError("真实文本任务的最终模型输入与冻结输入不一致")
 
 
@@ -187,13 +290,11 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
             project = session.get(Project, job.project_id)
             if project is None or project.owner_id != job.owner_id or session.scalar(select(User.id).where(User.id == job.owner_id)) is None:
                 raise ValueError("真实文本任务、账号和项目归属不一致")
-            ComposedInput.model_validate(job.input_json)
             binding = GenerationBinding.model_validate({"projectId": job.project_id, "sceneId": job.scene_id, "sourceNodeId": job.source_node_id, "outputNodeId": job.output_node_id, "projectRevision": job.project_revision, "input": job.input_json})
             request = job.input_json["request"]
             for key, value in {"sceneId": job.scene_id, "sourceNodeId": job.source_node_id, "outputNodeId": job.output_node_id, "task": job.task, "expectedRevision": job.project_revision, "operationId": job.operation_id, "prompt": job.input_json["sourcePrompt"]}.items():
                 if request[key] != value:
                     raise ValueError("真实文本请求与持久任务绑定不一致")
-            verify_text_prompt_contract(job.task, job.input_json)
             operation = session.scalar(select(Operation).where(Operation.owner_id == job.owner_id, Operation.project_id == job.project_id, Operation.operation_id == job.operation_id))
             if operation is None or operation.kind != "text.generate" or operation.payload_hash != digest(request) or operation.response_json != {"textGenerationId": job.id}:
                 raise ValueError("真实文本任务缺少对应的幂等操作记录")
@@ -201,9 +302,23 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
             applied = session.scalar(select(ProjectVersion).where(ProjectVersion.project_id == job.project_id, ProjectVersion.owner_id == job.owner_id, ProjectVersion.revision == job.applied_revision))
             if history is None or applied is None or history.data_json["id"] != job.project_id or applied.data_json["id"] != job.project_id:
                 raise ValueError("真实文本任务缺少冻结输入或目标写入的项目历史")
-            validate_canvas_binding(history.canvases_json, binding, output_type="text")
             frozen_canvas = next(canvas for canvas in history.canvases_json if canvas["sceneId"] == job.scene_id)
-            recompose_history(session, job, frozen_canvas)
+            source = next(node for node in frozen_canvas["nodes"] if node["id"] == job.source_node_id)
+            verify_text_prompt_contract(job.task, job.input_json, source)
+            if job.input_json["promptVersion"] in CANVAS_PROMPT_VERSIONS:
+                _, source_digest, composition = _canvas_composition_snapshot(
+                    frozen_canvas, job.source_node_id, request["prompt"], job.output_node_id,
+                    ready_videos=historical_ready_videos(session, job),
+                    historical_sources=_historical_result_sources(session, project, job.scene_id, frozen_canvas["nodes"]),
+                    **composition_options(request),
+                )
+                freeze_prompt_review(request, source, composition)
+                if source_digest != job.source_digest or any(job.input_json.get(key) != value for key, value in composition.items()):
+                    raise ValueError("真实历史画布重组的素材、提示词或来源摘要与冻结输入不一致")
+            else:
+                ComposedInput.model_validate(job.input_json)
+                validate_canvas_binding(history.canvases_json, binding, output_type="text")
+                recompose_history(session, job, frozen_canvas)
             try:
                 parsed = RESULTS[job.task].model_validate(job.result_json).model_dump()
                 raw = RESULTS[job.task].model_validate_json(job.partial_text).model_dump()
@@ -231,13 +346,7 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
             ledger = ledger[0]
             if (ledger.owner_id, ledger.project_id, ledger.remote_request_id, ledger.provider, ledger.input_tokens, ledger.output_tokens, ledger.total_tokens, ledger.cache_hit_tokens, ledger.cache_miss_tokens, ledger.cost_micros, ledger.price_json) != (job.owner_id, job.project_id, job.remote_request_id, job.provider, usage.prompt_tokens, usage.completion_tokens, usage.total_tokens, usage.prompt_cache_hit_tokens, usage.prompt_cache_miss_tokens, calculated, price) or job.cost_micros != calculated or ledger.model not in {MODEL, "DeepSeek-V4.1-Flash-1017"}:
                 raise ValueError("真实文本任务、供应商Token与费用账本不一致")
-            budget = session.get(Budget, "global")
-            ledger_total = session.scalar(select(func.coalesce(func.sum(TextUsageLedger.cost_micros), 0)))
-            verification_total = session.scalar(select(func.coalesce(func.sum(BudgetReservation.cost_micros), 0)))
-            reserved_jobs = session.scalar(select(func.coalesce(func.sum(TextGeneration.reserved_cost_micros), 0)))
-            reserved_verification = session.scalar(select(func.coalesce(func.sum(BudgetReservation.reserved_micros), 0)))
-            if budget is None or budget.text_spent_micros != ledger_total + verification_total or budget.text_reserved_micros != reserved_jobs + reserved_verification:
-                raise ValueError("主文本预算与真实Token账本及独立验证费用不一致")
+            verify_text_budget(session, job.input_json.get("textBudgetId", "global"))
             canvas = session.scalar(select(Canvas).where(Canvas.project_id == job.project_id, Canvas.scene_id == job.scene_id, Canvas.owner_id == job.owner_id))
             current_target = next((node for node in canvas.data_json["nodes"] if node["id"] == job.output_node_id), None) if canvas is not None else None
             ledger_data = {key: getattr(ledger, key) for key in ("id", "generation_id", "owner_id", "project_id", "remote_request_id", "provider", "model", "input_tokens", "output_tokens", "total_tokens", "cache_hit_tokens", "cache_miss_tokens", "cost_micros", "price_json", "created_at")}

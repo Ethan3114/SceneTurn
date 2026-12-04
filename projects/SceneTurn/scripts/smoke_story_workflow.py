@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import secrets
@@ -17,54 +18,54 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.core.config import Settings
-from app.core.security import decode_secret
-from app.models import Asset, BudgetReservation, TextProviderSettings
+from app.models import Asset, BudgetReservation
 from app.services.media import resolve_asset_path
 from app.services.projects import lock_write
-from app.services.text_generation import _reserve
+from app.services.text_generation import reserve_text_budget
 from app.services.text_provider import MODEL
 from agent_smoke_evidence import digest, register_agent_evidence, write_private_json
 from smoke_agents import accounting, call_records, database_snapshot, reconcile, response_json, stop_pending_runs
-from smoke_text import start_service, stop_service
+from smoke_text import personal_deepseek, start_service, stop_service
 
 
 def main():
+    parser = argparse.ArgumentParser(description="使用指定账号的个人 DeepSeek API Key 和已有视频验证互动叙事工作流")
+    parser.add_argument("--email", required=True, help="本机已保存个人 DeepSeek API Key 的账号邮箱")
+    args = parser.parse_args()
     os.environ["SCENETURN_TEXT_MAX_OUTPUT_TOKENS"] = "32768"
     os.environ["SCENETURN_TEXT_TIMEOUT"] = "600"
     settings = Settings(data_dir=ROOT / "data")
     source_engine = create_engine(settings.database_url, connect_args={"timeout": 10})
     verification_id = str(uuid.uuid4())
     directory = ROOT / ".intermediate" / "agent-smoke" / verification_id
-    directory.mkdir(parents=True, mode=0o700)
     data = directory / "data"
     with Session(source_engine) as session:
-        provider = session.get(TextProviderSettings, "platform")
-        if not provider or not provider.api_key_encrypted:
-            raise ValueError("平台Flash配置尚未保存")
-        secret = decode_secret(provider.api_key_encrypted, settings)
-        media = session.scalar(select(Asset).where(Asset.generation_id.is_not(None), Asset.mime_type == "video/mp4", Asset.duration_ms >= 5000).order_by(Asset.created_at))
+        lock_write(session)
+        owner, secret = personal_deepseek(session, args.email, settings)
+        media = session.scalar(select(Asset).where(Asset.owner_id == owner.id, Asset.generation_id.is_not(None),
+            Asset.mime_type == "video/mp4", Asset.duration_ms >= 5000).order_by(Asset.created_at))
         if media is None:
-            raise ValueError("缺少已完成的真实视频，本次未调用媒体模型")
+            raise ValueError("指定账号缺少时长至少五秒的真实生成视频")
         media_path = resolve_asset_path(settings, media.relpath)
         media_name = media.name
-        session.commit()
-        lock_write(session)
-        _reserve(session, 10000000, settings)
+        budget_id = reserve_text_budget(session, 10000000, settings, owner.id)
+        directory.mkdir(parents=True, mode=0o700)
         session.add(BudgetReservation(id=verification_id, purpose="real-agent-smoke", reserved_micros=10000000, cost_micros=0, status="reserved",
-            details_json={"isolatedData": str(data), "roles": ["director", "editor", "interaction_designer", "writer"], "workspace": "project", "limits": {"maxSteps": 24, "maxTokens": 32768, "maxCostMicros": 10000000}}))
+            details_json={"isolatedData": str(data), "roles": ["director", "editor", "interaction_designer", "writer"],
+                "workspace": "project", "limits": {"maxSteps": 24, "maxTokens": 32768, "maxCostMicros": 10000000}, "textBudgetId": budget_id}))
         session.commit()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    admin, password = f"story-{uuid.uuid4().hex}@example.com", secrets.token_urlsafe(24)
+    email, password = f"story-{uuid.uuid4().hex}@example.com", secrets.token_urlsafe(24)
     completed, restarted, process = False, False, None
     run_id, before_pid, after_pid, snapshot_sha = None, None, None, None
     print(json.dumps({"phase": "started", "verificationId": verification_id, "maximumCostYuan": 10, "mediaModelCalls": 0}), flush=True)
     with (directory / "service.log").open("w", encoding="utf-8") as log:
         try:
-            process = start_service(data, admin, port, log)
+            process = start_service(data, "", port, log)
             with httpx.Client(base_url=f"http://127.0.0.1:{port}/api/v1", headers={"Origin": "http://127.0.0.1:3210"}, timeout=30, trust_env=False) as client:
-                response_json(client.post("/auth/register", json={"email": admin, "password": password}))
+                response_json(client.post("/auth/register", json={"email": email, "password": password}))
                 response_json(client.put("/settings/text", json={"provider": "deepseek", "model": MODEL, "apiKey": secret}))
                 del secret
                 project = response_json(client.post("/projects", json={"title": "树林互动短片·真实Agent工作流"}))
@@ -119,7 +120,7 @@ def main():
                 before = database_snapshot(data)
                 snapshot_sha, before_pid = digest(before), process.pid
                 stop_service(process)
-                process = start_service(data, admin, port, log)
+                process = start_service(data, "", port, log)
                 after_pid = process.pid
                 assert before_pid != after_pid and digest(database_snapshot(data)) == snapshot_sha
                 assert response_json(client.get(f"/projects/{project_id}")) == saved

@@ -17,12 +17,12 @@ from app.agent_models import AgentRun
 from app.core.config import Settings
 from app.material_models import MaterialConversation, MaterialMessage
 from app.agent_schemas import RunRetryUnknown, RunLimitExtension
-from app.models import TextProviderSettings, User
 from app.services.agent import extend_run_limit, resume_run, retry_unknown_run
 from app.services.materials import view
 from app.services.projects import require_project
 from agent_smoke_evidence import load_agent_evidence, register_agent_evidence, write_private_json
 from smoke_agents import call_records
+from smoke_text import personal_account
 
 
 def api_pid():
@@ -37,6 +37,7 @@ def main():
     parser = argparse.ArgumentParser(description="恢复本人素材任务并核验实际重启，不提交媒体生成确认")
     parser.add_argument("action", choices=["resume", "retry-unknown", "extend-limit", "snapshot", "record"])
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--email", required=True, help="持有素材任务的本机账号邮箱")
     parser.add_argument("--call-id")
     parser.add_argument("--confirmed", action="store_true")
     parser.add_argument("--max-steps", type=int, default=24)
@@ -48,11 +49,11 @@ def main():
     if args.capture_id:
         directory /= str(args.capture_id)
     with Session(engine) as session:
+        user = personal_account(session, args.email)
         run = session.get(AgentRun, args.run_id)
-        provider = session.get(TextProviderSettings, "platform")
-        if run is None or provider is None or run.owner_id != provider.admin_owner_id or run.limits_json.get("workspace") != "materials":
-            raise ValueError("只能处理本机管理员自己的素材任务")
-        project = require_project(session, run.project_id, run.owner_id)
+        if run is None or run.owner_id != user.id or run.limits_json.get("workspace") != "materials":
+            raise ValueError("指定账号下没有该素材任务")
+        project = require_project(session, run.project_id, user.id)
         if args.action in {"resume", "retry-unknown", "extend-limit"}:
             operation = str(uuid.uuid4())
             if args.action == "resume":
@@ -61,12 +62,10 @@ def main():
             elif args.action == "retry-unknown":
                 body = RunRetryUnknown(operation_id=operation, expected_revision=project.revision, call_id=args.call_id,
                     confirmed=args.confirmed, max_steps=args.max_steps)
-                user = session.get(User, run.owner_id)
                 result = retry_unknown_run(session, run.project_id, run.id, user, body, settings)
                 repeated = retry_unknown_run(session, run.project_id, run.id, user, body, settings)
             else:
                 body = RunLimitExtension(operation_id=operation, expected_revision=project.revision, confirmed=args.confirmed, max_steps=args.max_steps)
-                user = session.get(User, run.owner_id)
                 result = extend_run_limit(session, run.project_id, run.id, user, body, settings)
                 repeated = extend_run_limit(session, run.project_id, run.id, user, body, settings)
             assert repeated.id == result.id

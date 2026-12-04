@@ -33,6 +33,7 @@ COPY frontend/LICENSE ./frontend/LICENSE
 COPY frontend/electron/exporter.js ./frontend/electron/exporter.js
 COPY frontend/shared/assetPaths.js frontend/shared/graphRuntimeCore.mjs frontend/shared/runtimeCore.mjs ./frontend/shared/
 
+RUN chmod -R a+rX /opt/sceneturn/backend /opt/sceneturn/frontend /opt/sceneturn/scripts
 WORKDIR /opt/sceneturn/backend
 USER 10001:10001
 RUN node --version && ffmpeg -version && ffprobe -version

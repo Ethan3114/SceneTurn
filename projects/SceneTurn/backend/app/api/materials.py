@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, get_db
 from app.core.config import get_settings
+from app.core.errors import AppError
 from app.material_models import MaterialConversation
 from app.material_schemas import MaterialAnswer, MaterialCreate, MaterialEnvelope, MaterialList, MaterialSend, material_request_payload
 from app.models import User
@@ -13,7 +14,6 @@ from app.services import materials
 from app.services.projects import require_project, require_scene
 from app.services.projects import get_operation, lock_write, save_operation
 from app.services.material_review import answer_review
-from app.services.text_generation import require_text_admin
 from app.image_models import ImageJob
 from app.schemas import WireModel
 from app.services.canvas_delivery import material_canvas_ids, public_canvas
@@ -89,7 +89,9 @@ def answer(project_id: str, scene_id: str, conversation_id: str, body: MaterialA
 
 @router.get("/{conversation_id}/developer")
 def developer(project_id: str, scene_id: str, conversation_id: str, user: User = Depends(current_user), session: Session = Depends(get_db)):
-    require_text_admin(user, get_settings())
+    developer_email = get_settings().text_admin_email.strip().casefold()
+    if not developer_email or user.email.casefold() != developer_email:
+        raise AppError(403, "MATERIAL_DIAGNOSTICS_FORBIDDEN", "素材执行记录仅向开发人员开放")
     conversation = materials.require_material(session, project_id, scene_id, conversation_id, user.id)
     from app.services.agent import run_view
     records = materials.message_records(session, conversation)

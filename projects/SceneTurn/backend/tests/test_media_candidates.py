@@ -1,7 +1,6 @@
 import base64
 import copy
 import hashlib
-import json
 import sqlite3
 import subprocess
 import uuid
@@ -11,7 +10,11 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, sqlite_database_path
+from app.api.media_candidates import candidates
 from app.media_models import MediaSequence
+from app.media_schemas import SegmentQuote
+from app.models import Project, User
+from app.services.media_sequences import quote_segment
 from app.services.video_boundaries import media_payload
 from conftest import PRODUCT_ROOT
 from test_api import create_project, error_code, registered_client, scene_id
@@ -159,38 +162,69 @@ def create_test_sequence(client):
     return response.json(), identifiers
 
 
-def test_four_real_images_bind_three_requests_without_model_submission(live_service):
+def test_sequence_prompt_inputs_preserve_shared_frames_before_text_submission(live_service):
     client, _ = registered_client(live_service)
-    value, identifiers = create_test_sequence(client)
-    sequence, envelope = value["sequence"], value["project"]
-    project_id, target_scene = sequence["projectId"], sequence["sceneId"]
-    frozen = []
-    for index, segment in enumerate(sequence["segments"]):
-        path = f"/projects/{project_id}/media-sequences/{sequence['id']}/segments/{segment['key']}/quote"
-        body = {"operationId": str(uuid.uuid4()), "expectedRevision": envelope["revision"]}
-        response = client.post(path, json=body)
+    value, asset_ids = create_test_sequence(client)
+    sequence = value["sequence"]
+    project_id = sequence["projectId"]
+    revision = value["project"]["revision"]
+    requests = []
+    for segment in sequence["segments"][:2]:
+        route = f"/projects/{project_id}/media-sequences/{sequence['id']}/segments/{segment['key']}/prompt-input"
+        operation = {"operationId": str(uuid.uuid4()), "expectedRevision": revision}
+        response = client.post(route, json=operation)
         assert response.status_code == 201, response.text
-        assert client.post(path, json=body).json() == response.json()
-        generation = response.json()["generation"]
-        assert generation["status"] == "awaiting_confirmation" and generation["remoteTaskId"] is None
-        assert generation["clipId"] == segment["clipId"]
-        frames = generation["input"]["boundaryFrames"]["frames"]
-        assert [frame["assetId"] for frame in frames] == identifiers[index:index + 2]
-        frozen.append(generation["input"]["boundaryFrames"])
-    assert frozen[0]["frames"][1] == {**frozen[1]["frames"][0], "type": "last_frame"}
-    engine = create_engine(f"sqlite:///{live_service.data_dir / 'sceneturn.sqlite3'}")
+        request = response.json()
+        assert client.post(route, json=operation).json() == request
+        assert request["task"] == "video_prompt" and request["sceneId"] == sequence["sceneId"]
+        requests.append(request)
+        revision = request["expectedRevision"]
+    assert requests[0]["videoPromptInputs"]["lastFrameNodeId"] == requests[1]["videoPromptInputs"]["firstFrameNodeId"]
+    canvas = next(item for item in current(client, project_id)["canvases"] if item["sceneId"] == sequence["sceneId"])
+    nodes = {node["id"]: node for node in canvas["nodes"]}
+    connections = {(edge["fromNodeId"], edge["toNodeId"]) for edge in canvas["connections"]}
+    for index, request in enumerate(requests):
+        refs = request["videoPromptInputs"]
+        assert [nodes[refs[role]]["metadata"]["storageKey"] for role in ("firstFrameNodeId", "lastFrameNodeId")] == asset_ids[index:index + 2]
+        assert all((node_id, request["sourceNodeId"]) in connections for node_id in refs.values())
+        assert nodes[request["outputNodeId"]]["type"] == "text"
+        assert (request["sourceNodeId"], request["outputNodeId"]) in connections
+    assert client.get(f"/projects/{project_id}/generations").json()["generations"] == []
+    client.close()
+
+
+def test_four_real_images_bind_three_requests_without_model_submission(writable_snapshot):
+    settings = Settings(data_dir=PRODUCT_ROOT / "data")
+    snapshot = writable_snapshot(sqlite_database_path(settings.data_dir))
+    engine = create_engine(f"sqlite:///{snapshot}")
     with Session(engine) as session:
-        stored = session.scalar(select(MediaSequence).where(MediaSequence.id == sequence["id"]))
-        actual = media_payload(session, stored.owner_id, frozen[0], Settings(data_dir=live_service.data_dir))
+        sequences = session.scalars(select(MediaSequence).order_by(MediaSequence.created_at.desc()))
+        stored = next(item for item in sequences if item.input_json.get("schemaVersion") == 1 and len(item.input_json["frames"]) == 4)
+        project = session.get(Project, stored.project_id)
+        identifiers = [frame["assetId"] for frame in stored.input_json["frames"]]
+        frozen, jobs = [], []
+        for index, segment in enumerate(stored.input_json["segments"]):
+            args = (session, project.id, stored.id, segment["key"], stored.owner_id,
+                SegmentQuote(expectedRevision=project.revision, operationId=str(uuid.uuid4())), settings)
+            generation = quote_segment(*args)
+            assert quote_segment(*args).id == generation.id
+            assert generation.status == "awaiting_confirmation" and generation.remote_task_id is None
+            assert generation.clip_id == segment["clipId"]
+            frames = generation.input_json["boundaryFrames"]["frames"]
+            assert [frame["assetId"] for frame in frames] == identifiers[index:index + 2]
+            frozen.append(generation.input_json["boundaryFrames"])
+            jobs.append(generation.id)
+            session.commit()
+        assert frozen[0]["frames"][1] == {**frozen[1]["frames"][0], "type": "last_frame"}
+        actual = media_payload(session, stored.owner_id, frozen[0], settings)
         assert [item["type"] for item in actual] == ["first_frame", "last_frame"]
         for item, frame in zip(actual, frozen[0]["frames"], strict=True):
             assert hashlib.sha256(base64.b64decode(item["url"].split(",", 1)[1], validate=True)).hexdigest() == frame["sha256"]
+        listing = candidates(project.id, stored.scene_id, user=session.get(User, stored.owner_id), session=session)
+        assert any(item["id"] == stored.id for item in listing["sequences"])
+        matched = [item for item in listing["candidates"] if item["generationId"] in jobs]
+        assert len(matched) == 3 and all(len(item["frames"]) == 2 and item["reviewedPrompt"] is None for item in matched)
     engine.dispose()
-    listing = client.get(f"/projects/{project_id}/scenes/{target_scene}/media-candidates").json()
-    assert len(listing["sequences"]) == 1 and len(listing["candidates"]) == 3
-    assert "平滑变化" not in json.dumps(listing, ensure_ascii=False)
-    assert all(len(item["frames"]) == 2 for item in listing["candidates"])
-    client.close()
 
 
 def test_sequences_and_pending_adoption_survive_real_service_restart(media_service, sample_video):

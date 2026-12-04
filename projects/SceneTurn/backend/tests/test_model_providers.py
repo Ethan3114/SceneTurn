@@ -2,6 +2,7 @@ import asyncio
 import base64
 import copy
 import json
+import secrets
 import time
 import uuid
 from contextlib import closing
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.agent_models import AgentRun
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.core.security import hash_password
+from app.core.security import hash_password, initialize_secret_store
 from app.image_models import ImageJob
 from app.models import Base, Budget, BudgetReservation, Project, ProjectVersion, User, new_id
 from app.provider_models import ModelProviderConnection
@@ -21,7 +22,7 @@ from app.provider_schemas import ModelProviderUpdate, ProjectModelDefaultsUpdate
 from app.services.ark import image_request, video_request
 from app.services.image_queue import _execute_ark_job, claim_job, recover_jobs
 from app.services.projects import create_project_record, payload_digest
-from app.services.providers import LEGACY_DEFAULTS, MODEL_PROFILES, freeze_selection, profile, project_defaults, registry_view, set_project_defaults, update_provider
+from app.services.providers import LEGACY_DEFAULTS, MODEL_PROFILES, freeze_selection, frozen_key, profile, project_defaults, registry_view, set_project_defaults, update_provider
 from app.services.qwen import endpoint, request_body
 from test_api import create_project, error_code, registered_client, save_generation_node, quote_request, scene_id
 from test_codex_connections import pair
@@ -59,7 +60,6 @@ def test_real_http_registry_defaults_ownership_and_unconfigured_generation(live_
         assert not any(item["available"] for item in catalog["models"])
         assert "apiKey" not in json.dumps(catalog)
         error_code(second.get("/settings/model-providers", params={"projectId": project_id}), 404)
-        error_code(first.put("/settings/model-providers/aliyun-qwen", json={"expectedRevision": 0, "workspaceId": "workspace"}), 403)
         forbidden = {**LEGACY_DEFAULTS, "image": "codex-image", "expectedRevision": envelope["revision"], "operationId": str(uuid.uuid4())}
         assert error_code(first.put(f"/projects/{project_id}/model-defaults", json=forbidden), 409) == "CODEX_IMAGE_CONNECTION_UNAVAILABLE"
         request = {**LEGACY_DEFAULTS, "text": "qwen-flash", "image": "seedream-5-5", "expectedRevision": envelope["revision"], "operationId": str(uuid.uuid4())}
@@ -73,6 +73,63 @@ def test_real_http_registry_defaults_ownership_and_unconfigured_generation(live_
         scene_id, node_id, _ = save_generation_node(first, envelope)
         video = {**quote_request(scene_id, node_id), "modelProfileId": "seedance-2-5"}
         assert error_code(first.post(f"/projects/{project_id}/generations/quote", json=video), 503) == "MODEL_NOT_CONFIGURED"
+
+
+def test_personal_text_credentials_are_shared_between_settings_routes_only_for_the_same_account(live_service):
+    first, _ = registered_client(live_service)
+    second, _ = registered_client(live_service)
+    registry = "/settings/model-providers"
+    legacy = "/settings/text"
+    with closing(first), closing(second):
+        first_key = secrets.token_urlsafe(24)
+        response = first.put(legacy, json={"apiKey": first_key})
+        assert response.status_code == 200 and response.json()["configured"]
+        assert first_key not in response.text
+        initial = second.get(legacy).json()
+        assert initial["canManage"] and not initial["configured"]
+
+        response = first.get(registry)
+        assert first_key not in response.text
+        models = {item["id"]: item for item in response.json()["models"]}
+        assert models["deepseek-flash"]["available"]
+        response = second.put(f"{registry}/deepseek", json={"expectedRevision": 0, "apiKey": secrets.token_urlsafe(24)})
+        assert response.status_code == 200 and second.get(legacy).json()["configured"]
+
+        qwen_key = secrets.token_urlsafe(24)
+        response = first.put(f"{registry}/aliyun-qwen", json={"expectedRevision": 0, "apiKey": qwen_key,
+            "workspaceId": "owner-workspace", "prices": {"qwen-flash": {
+                "version": "测试费率", "verified": True, "cacheHitMicrosPerMillion": 100_000,
+                "cacheMissMicrosPerMillion": 1_000_000, "outputMicrosPerMillion": 3_000_000}}})
+        assert response.status_code == 200 and qwen_key not in response.text
+        mine = next(item for item in response.json()["models"] if item["id"] == "qwen-flash")
+        assert mine["available"]
+        other = next(item for item in second.get(registry).json()["connections"] if item["providerId"] == "aliyun-qwen")
+        assert other["canManage"] and not other["configured"] and other["revision"] == 0
+        assert other["workspaceId"] is None and not other["prices"]
+        assert error_code(first.put(f"{registry}/deepseek", json={"expectedRevision": 0, "apiKey": secrets.token_urlsafe(24)}), 409) == "MODEL_CONFIGURATION_CONFLICT"
+
+
+def test_frozen_text_key_requires_personal_owner_and_current_revision(provider_database, tmp_path):
+    engine, (owner_id, project_id) = provider_database
+    settings = Settings(data_dir=tmp_path, master_key=None)
+    initialize_secret_store(settings)
+    with Session(engine) as session:
+        owner = session.get(User, owner_id)
+        other = User(email=f"{new_id()}@provider.invalid", password_hash=hash_password(new_id()))
+        session.add(other)
+        session.commit()
+        key = secrets.token_urlsafe(24)
+        update_provider(session, owner, "deepseek", ModelProviderUpdate(api_key=key), settings)
+        project = session.get(Project, project_id)
+        snapshot = freeze_selection(session, owner.id, project, "text")
+        assert frozen_key(session, owner.id, snapshot, settings) == key
+        with pytest.raises(AppError) as blocked:
+            frozen_key(session, other.id, snapshot, settings)
+        assert blocked.value.code == "MODEL_CONFIGURATION_CHANGED"
+        update_provider(session, owner, "deepseek", ModelProviderUpdate(expected_revision=1, api_key=secrets.token_urlsafe(24)), settings)
+        with pytest.raises(AppError) as stale:
+            frozen_key(session, owner.id, snapshot, settings)
+        assert stale.value.code == "MODEL_CONFIGURATION_CHANGED"
 
 
 def test_personal_codex_default_requires_an_image_capable_project_connection(live_service):
@@ -214,9 +271,13 @@ def test_real_sequence_keeps_original_model_when_project_default_changes(live_se
         defaults = client.put(f"/projects/{project_id}/model-defaults", json={**LEGACY_DEFAULTS, "video": "seedance-2-5",
             "expectedRevision": value["project"]["revision"], "operationId": str(uuid.uuid4())})
         assert defaults.status_code == 200, defaults.text
-        quoted = client.post(f"/projects/{project_id}/media-sequences/{value['sequence']['id']}/segments/segment-1/quote", json={
+        path = f"/projects/{project_id}/media-sequences/{value['sequence']['id']}/segments/segment-1"
+        quoted = client.post(f"{path}/quote", json={
             "operationId": str(uuid.uuid4()), "expectedRevision": defaults.json()["revision"]})
-        assert quoted.status_code == 201, quoted.text
-        generation = quoted.json()["generation"]
-        assert generation["input"]["model"] == "wan3.0-video" and generation["input"]["request"]["modelProfileId"] == "wan-3-0"
-        assert generation["status"] == "awaiting_confirmation"
+        assert quoted.status_code == 409 and quoted.json()["error"]["code"] == "PROMPT_REVIEW_REQUIRED"
+        prepared = client.post(f"{path}/prompt-input", json={
+            "operationId": str(uuid.uuid4()), "expectedRevision": defaults.json()["revision"]})
+        assert prepared.status_code == 201, prepared.text
+        canvas = client.get(f"/projects/{project_id}/canvases/{target_scene}").json()["canvas"]
+        source = next(node for node in canvas["nodes"] if node["id"] == prepared.json()["sourceNodeId"])
+        assert source["metadata"]["modelProfileId"] == "wan-3-0" and source["metadata"]["videoSourceMode"] == "frames"

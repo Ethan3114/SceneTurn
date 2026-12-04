@@ -1,4 +1,8 @@
 import json
+import os
+import secrets
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -11,13 +15,17 @@ from app.core.errors import AppError
 from app.agent_schemas import AgentRunView, RunRetryUnknown, RunLimitExtension
 from app.services.agent import _apply_native_call, _native_messages, _safe_native_rejection, _unknown_retry_authorized, extend_run_limit, resume_run, retry_unknown_run, run_view
 from app.services.agent_provider import MATERIAL_NATIVE_AGENT_PROTOCOL, decode_platform_message, native_batch_ids
-from app.core.config import Settings, sqlite_database_path
-from app.models import Budget, BudgetReservation, Project, TextProviderSettings, User
+from app.core.config import LEGACY_SETTINGS_PREFIX, SETTINGS_PREFIX, Settings, sqlite_database_path
+from app.core.security import initialize_secret_store
+from app.models import Budget, BudgetReservation, Project, User
+from app.provider_schemas import ModelProviderUpdate
 from app.material_models import MaterialConversation, MaterialMessage
 from app.services.materials import view
 from app.services.context import SourceResolver, retrieve_context
 from app.services.projects import payload_digest
+from app.services.providers import update_provider
 from app.tools.project_tools import _read_artifact, execute_tool, require_canvas
+from conftest import PRODUCT_ROOT
 
 
 DATABASE = sqlite_database_path(Path(__file__).resolve().parents[2] / "data")
@@ -29,8 +37,18 @@ UNKNOWN_SNAPSHOT = DATABASE.parent.parent / ".intermediate/material-recovery/eaf
 def unknown_database(writable_snapshot, request):
     snapshot = UNKNOWN_SNAPSHOT.with_name(request.param) if hasattr(request, "param") else UNKNOWN_SNAPSHOT
     database = writable_snapshot(snapshot)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith((SETTINGS_PREFIX, LEGACY_SETTINGS_PREFIX))}
+    environment.update(SCENETURN_DATA_DIR=str(database.parent), SCENETURN_TMP_DIR=str(database.parent),
+        SCENETURN_WORKER_ENABLED="false", TMPDIR=str(database.parent))
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=PRODUCT_ROOT / "backend", env=environment, check=True)
     engine = create_engine(f"sqlite:///{database}")
     request.addfinalizer(engine.dispose)
+    settings = Settings(data_dir=database.parent, worker_enabled=False)
+    initialize_secret_store(settings)
+    with Session(engine) as session:
+        run = session.get(AgentRun, "eafe14be-35fd-4bf6-97c3-613133121dcd")
+        update_provider(session, session.get(User, run.owner_id), "deepseek",
+            ModelProviderUpdate(expected_revision=0, api_key=secrets.token_urlsafe(24)), settings)
     return engine, database.parent
 
 
@@ -103,7 +121,7 @@ def test_actual_unknown_submission_requires_confirmation_and_keeps_original_rese
     with Session(engine) as session:
         run = session.get(AgentRun, "eafe14be-35fd-4bf6-97c3-613133121dcd")
         call = session.get(AgentCall, "cbd46923-d04b-47c9-8cf1-4dbd40e54b1d")
-        user = session.get(User, session.get(TextProviderSettings, "platform").admin_owner_id)
+        user = session.get(User, run.owner_id)
         settings = Settings(data_dir=directory, text_admin_email=user.email, worker_enabled=False)
         before_budget = session.get(Budget, "global").text_reserved_micros
         reservation = session.get(BudgetReservation, call.id)

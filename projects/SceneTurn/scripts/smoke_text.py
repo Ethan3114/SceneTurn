@@ -12,9 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.orm import Session
 
 
@@ -22,10 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.core.config import Settings, sqlite_database_path
-from app.core.security import decode_secret
-from app.models import Budget, BudgetReservation, TextGeneration, TextProviderSettings
+from app.core.errors import AppError
+from app.models import Budget, BudgetReservation, TextGeneration, TextUsageLedger, User
 from app.services.projects import lock_write
-from app.services.text_generation import _reserve
+from app.services.providers import connection, frozen_key
+from app.services.text_generation import reserve_text_budget
 from app.services.text_provider import MODEL, RESULTS, cost_micros, task_instructions
 
 
@@ -45,14 +44,59 @@ def within_product(path: Path) -> Path:
     return resolved
 
 
+def personal_account(session: Session, email: str) -> User:
+    owner = session.scalar(select(User).where(User.email == email.strip().lower()))
+    if owner is None:
+        raise ValueError("指定邮箱在本机数据库中没有账号")
+    return owner
+
+
+def personal_deepseek(session: Session, email: str, settings: Settings) -> tuple[User, str]:
+    owner = personal_account(session, email)
+    provider = connection(session, owner.id, "deepseek")
+    if provider is None or not provider.api_key_encrypted:
+        raise ValueError("请在指定账号的模型设置中保存个人 DeepSeek API Key")
+    snapshot = {"connectionId": provider.id, "connectionRevision": provider.revision, "providerId": "deepseek"}
+    try:
+        return owner, frozen_key(session, owner.id, snapshot, settings)
+    except AppError as error:
+        raise ValueError(error.message) from None
+
+
+def verify_text_budget(session: Session, budget_id: str) -> None:
+    budget = session.get(Budget, budget_id)
+    job_budget = func.coalesce(TextGeneration.input_json["textBudgetId"].as_string(), "global")
+    reservation_budget = func.coalesce(BudgetReservation.details_json["textBudgetId"].as_string(), "global")
+    ledger_total = session.scalar(select(func.coalesce(func.sum(TextUsageLedger.cost_micros), 0)).join(
+        TextGeneration, TextGeneration.id == TextUsageLedger.generation_id).where(job_budget == budget_id))
+    verification_total, reserved_verification = session.execute(select(func.coalesce(func.sum(BudgetReservation.cost_micros), 0),
+        func.coalesce(func.sum(BudgetReservation.reserved_micros), 0)).where(reservation_budget == budget_id)).one()
+    reserved_jobs = session.scalar(select(func.coalesce(func.sum(TextGeneration.reserved_cost_micros), 0)).where(job_budget == budget_id))
+    if budget is None or (budget.text_spent_micros, budget.text_reserved_micros) != (ledger_total + verification_total, reserved_jobs + reserved_verification):
+        raise ValueError("文本预算与对应账号的真实用量和未结预留不一致")
+
+
+def reconcile_budget(session: Session, reservation: BudgetReservation, additional: int, remaining: int) -> None:
+    budget_id = reservation.details_json.get("textBudgetId", "global")
+    changed = session.execute(update(Budget).where(Budget.id == budget_id,
+        Budget.text_reserved_micros >= reservation.reserved_micros).values(
+        text_reserved_micros=Budget.text_reserved_micros - reservation.reserved_micros + remaining,
+        text_spent_micros=Budget.text_spent_micros + additional,
+    ))
+    if changed.rowcount != 1:
+        raise ValueError("对应预算账户的验证结算发生冲突")
+
+
 def upper_cost(task: str, maximum: int) -> int:
     prompt = f"{PROMPTS[task]}\n\n【文本1】\n{IDEA}"
     upper = len(task_instructions(task).encode()) + len(prompt.encode()) + 1024
     return cost_micros(0, upper, maximum, {"cacheHitMicrosPerMillion": 40000, "cacheMissMicrosPerMillion": 2000000, "outputMicrosPerMillion": 8000000})
 
 
-def start_service(data: Path, admin: str, port: int, log):
-    environment = {**os.environ, "SCENETURN_DATA_DIR": str(data), "SCENETURN_TEXT_ADMIN_EMAIL": admin, "SCENETURN_WORKER_ENABLED": "true", "TMPDIR": str(ROOT / ".intermediate" / "text-smoke"), "PYTHONUNBUFFERED": "1"}
+def start_service(data: Path, diagnostic_email: str, port: int, log):
+    temporary = data.parent / "tmp"
+    temporary.mkdir(exist_ok=True, mode=0o700)
+    environment = {**os.environ, "SCENETURN_DATA_DIR": str(data), "SCENETURN_TEXT_ADMIN_EMAIL": diagnostic_email, "SCENETURN_WORKER_ENABLED": "true", "TMPDIR": str(temporary), "PYTHONUNBUFFERED": "1"}
     process = subprocess.Popen([str(ROOT / "backend" / ".venv" / "bin" / "python"), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port), "--no-access-log"], cwd=ROOT / "backend", env=environment, stdout=log, stderr=log, umask=0o077)
     for _ in range(100):
         if process.poll() is not None:
@@ -118,9 +162,7 @@ def reconcile(source_engine, isolated_data: Path, reservation_id: str) -> dict:
         additional = spent - reservation.cost_micros
         if additional < 0 or additional + unknown > reservation.reserved_micros:
             raise ValueError("隔离用量与主预算预留不一致，保留现有费用预留")
-        updated = session.execute(update(Budget).where(Budget.id == "global", Budget.text_reserved_micros >= reservation.reserved_micros).values(text_reserved_micros=Budget.text_reserved_micros - reservation.reserved_micros + unknown, text_spent_micros=Budget.text_spent_micros + additional))
-        if updated.rowcount != 1:
-            raise ValueError("主预算结算发生冲突")
+        reconcile_budget(session, reservation, additional, unknown)
         reservation.cost_micros, reservation.reserved_micros = spent, unknown
         reservation.status, reservation.updated_at = ("unknown" if unknown else "settled"), time.time()
         reservation.details_json = {**reservation.details_json, "jobs": details, "reconciledAt": datetime.now(timezone.utc).isoformat()}
@@ -129,7 +171,8 @@ def reconcile(source_engine, isolated_data: Path, reservation_id: str) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="通过正式DeepSeek文本API验证真实结构、输出保存和重启恢复，并计入主预算")
+    parser = argparse.ArgumentParser(description="通过个人 DeepSeek API Key 验证文本结构、输出保存和重启恢复，费用计入对应账号的预算")
+    parser.add_argument("--email", required=True, help="本机已保存个人 DeepSeek API Key 的账号邮箱")
     parser.add_argument("--provider-data", type=Path, default=ROOT / "data")
     parser.add_argument("--tasks", nargs="+", choices=list(PROMPTS), default=list(PROMPTS))
     parser.add_argument("--max-tokens", type=int, default=512)
@@ -139,28 +182,24 @@ def main() -> None:
         raise ValueError("真实冒烟输出上限必须在64至4096之间")
     source_data = within_product(args.provider_data)
     if not sqlite_database_path(source_data).is_file():
-        raise ValueError("本产品尚未保存平台配置")
-    os.environ["SCENETURN_DATA_DIR"] = str(source_data)
-    configuration = Config(str(ROOT / "backend" / "alembic.ini"))
-    command.upgrade(configuration, "head")
+        raise ValueError("指定数据目录没有本机 SceneTurn 数据库")
+    environment = {**os.environ, "SCENETURN_DATA_DIR": str(source_data)}
+    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=ROOT / "backend",
+        env=environment, check=True, capture_output=True)
     source_settings = Settings(data_dir=source_data)
     source_engine = create_engine(source_settings.database_url, connect_args={"timeout": 10})
-    with Session(source_engine) as session:
-        provider = session.get(TextProviderSettings, "platform")
-        if provider is None or not provider.api_key_encrypted:
-            raise ValueError("请先在本产品安全设置保存真实平台Key；本次未发送模型请求")
-        secret = decode_secret(provider.api_key_encrypted, source_settings)
     run_id = str(uuid.uuid4())
     run_dir = ROOT / ".intermediate" / "text-smoke" / run_id
     isolated_data = run_dir / "data"
-    run_dir.mkdir(parents=True, mode=0o700)
     upper = sum(upper_cost(task, args.max_tokens) for task in args.tasks)
     with Session(source_engine) as session:
         lock_write(session)
-        _reserve(session, upper, source_settings)
-        session.add(BudgetReservation(id=run_id, purpose="real-text-smoke", reserved_micros=upper, cost_micros=0, status="reserved", details_json={"isolatedData": str(isolated_data), "tasks": args.tasks, "maxTokens": args.max_tokens}))
+        owner, secret = personal_deepseek(session, args.email, source_settings)
+        budget_id = reserve_text_budget(session, upper, source_settings, owner.id)
+        run_dir.mkdir(parents=True, mode=0o700)
+        session.add(BudgetReservation(id=run_id, purpose="real-text-smoke", reserved_micros=upper, cost_micros=0, status="reserved", details_json={"isolatedData": str(isolated_data), "tasks": args.tasks, "maxTokens": args.max_tokens, "textBudgetId": budget_id}))
         session.commit()
-    admin = f"text-smoke-{uuid.uuid4().hex}@example.com"
+    email = f"text-smoke-{uuid.uuid4().hex}@example.com"
     password = secrets.token_urlsafe(24)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -170,10 +209,10 @@ def main() -> None:
     verification_checks = {"beforeRestart": [], "afterRestart": []}
     with (run_dir / "service.log").open("w", encoding="utf-8") as log:
         try:
-            process = start_service(isolated_data, admin, port, log)
+            process = start_service(isolated_data, "", port, log)
             base_url = f"http://127.0.0.1:{port}/api/v1"
             with httpx.Client(base_url=base_url, headers={"Origin": "http://127.0.0.1:3210"}, timeout=20, trust_env=False) as client:
-                response = client.post("/auth/register", json={"email": admin, "password": password}); response.raise_for_status()
+                response = client.post("/auth/register", json={"email": email, "password": password}); response.raise_for_status()
                 response = client.put("/settings/text", json={"provider": "deepseek", "model": MODEL, "apiKey": secret}); response.raise_for_status()
                 del secret
                 response = client.post("/projects", json={"title": "真实文本结构与恢复验证"}); response.raise_for_status()
@@ -223,7 +262,7 @@ def main() -> None:
                 for job in completed:
                     verification_checks["beforeRestart"].append(verify_restart_record(job["id"], isolated_data, base_url, "--capture-before-restart"))
                 stop_service(process)
-                process = start_service(isolated_data, admin, port, log)
+                process = start_service(isolated_data, "", port, log)
                 for before in completed:
                     response = client.get(f"/text-generations/{before['id']}"); response.raise_for_status()
                     after = response.json()["textGeneration"]

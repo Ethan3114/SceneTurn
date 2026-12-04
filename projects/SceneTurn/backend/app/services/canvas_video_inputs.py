@@ -45,7 +45,9 @@ def requested_media(request):
         raise AppError(422, "VIDEO_REFERENCE_MEDIA_REQUIRED", "参考生成至少需要一张参考图片或一段参考视频")
     media = [(kind, node_id) for kind, node_id in (("first_frame", first), ("last_frame", last), ("reference_video", video)) if node_id]
     media.extend(("reference_image", node_id) for node_id in images)
-    if media and request.get("boundaryFrames"):
+    boundary = request.get("boundaryFrames")
+    sequence_frames = boundary and boundary.get("sourceType") == "media_sequence" and first and last and not has_reference and mode is None
+    if media and boundary and not sequence_frames:
         raise AppError(422, "VIDEO_MEDIA_COMBINATION_INVALID", "当前镜头已有固定的分镜帧来源")
     return media
 

@@ -16,6 +16,27 @@ from app.services.sensetime import MAX_IMAGE_BYTES
 IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
 
+def reference_image_jobs(session, run, approved, source_ids):
+    jobs = session.scalars(select(ImageJob).where(
+        ImageJob.owner_id == run.owner_id, ImageJob.project_id == run.project_id,
+        ImageJob.run_id.in_({run_id for run_id, _, _ in approved}), ImageJob.node_id.in_(source_ids),
+        ImageJob.status == "ready",
+    ).order_by(ImageJob.created_at, ImageJob.id)).all()
+    prior = [job for job in jobs if (job.run_id, job.node_id, job.artifact_hash) in approved]
+    representatives = {(job.node_id, job.request_json.get("referenceGroup")): job for job in reversed(prior)}
+    return prior, list(representatives.values())
+
+
+def adopted_image_references(session, run, handoff):
+    adopted = {(item["runId"], item["nodeId"], item["artifactHash"]): item["role"] for item in handoff
+               if item["role"] in {"character_designer", "scene_designer"}}
+    if not adopted:
+        return []
+    _, images = reference_image_jobs(session, run, adopted, {node_id for _, node_id, _ in adopted})
+    return [{"assetId": job.asset_id, "label": job.label, "nodeId": job.node_id,
+             "role": adopted[(job.run_id, job.node_id, job.artifact_hash)]} for job in images if job.asset_id]
+
+
 def validate_reference_assets(session, project, asset_ids, settings, frozen=None):
     if len(asset_ids) > 5 or len(set(asset_ids)) != len(asset_ids):
         raise AppError(422, "MATERIAL_REFERENCE_ASSET_LIMIT", "参考图片最多选择5张，且不能重复")

@@ -106,3 +106,24 @@ def test_real_registry_keeps_scoped_provider_keys_encrypted_and_checks_revision(
                 and compare_digest(decode_secret(retained[0], settings), secret)):
             pytest.fail("供应商密文没有正确保留")
         assert retained[2] == "new-beijing"
+
+    deepseek = {**values, "identifier": str(uuid.uuid4()), "provider": "deepseek", "workspace": False,
+        "config": json.dumps({"region": "cn-beijing"})}
+    qwen = {**values, "identifier": str(uuid.uuid4()), "provider": "aliyun-qwen", "workspace": False,
+        "config": json.dumps({"region": "cn-beijing", "workspaceId": "personal-qwen"})}
+    with admin.begin() as connection:
+        connection.execute(text("""INSERT INTO sceneturn.model_provider_connections
+            (id, owner_id, scope_key, provider_id, api_key_encrypted, config_json, revision, updated_at)
+            VALUES (:id, :owner, 'platform', 'aliyun-qwen', :key, '{}', 1, 1)"""),
+            {"id": str(uuid.uuid4()), "owner": creator_id, "key": encrypted})
+    with rpc_transaction() as connection:
+        own = ProviderRegistrySnapshot.model_validate(connection.execute(registry, {"owner": creator_id, "project": None}).scalar_one())
+        assert not own.connections["aliyun-qwen"].configured
+        assert connection.execute(store, deepseek).scalar_one() == 1
+        assert connection.execute(store, qwen).scalar_one() == 1
+        own = ProviderRegistrySnapshot.model_validate(connection.execute(registry, {"owner": creator_id, "project": None}).scalar_one())
+        other = ProviderRegistrySnapshot.model_validate(connection.execute(registry, {"owner": other_id, "project": None}).scalar_one())
+        assert own.connections["deepseek"].configured and own.connections["aliyun-qwen"].configured
+        assert own.connections["aliyun-qwen"].config["workspaceId"] == "personal-qwen"
+        assert not other.connections["deepseek"].configured and not other.connections["aliyun-qwen"].configured
+        assert other.connections["aliyun-qwen"].config == {}

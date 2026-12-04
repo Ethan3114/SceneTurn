@@ -1,0 +1,176 @@
+from contextlib import closing
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app.api.text_generations import TextCreate
+from app.core.config import sqlite_database_path
+from app.core.errors import AppError
+from app.models import Project
+from app.services.generation import _canvas_composition_snapshot
+from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input
+from app.services.prompts.realistic_skin import skin_reference
+from app.services.prompts.text import VIDEO_PROMPT_VERSION, text_prompt_version
+from app.services.prompt_body_validation import check_source_references, media_prompt_error
+from app.services.prompt_review import review_input_digest
+from app.services.text_generation import _format_result, _video_preview_images, text_instruction
+from app.services.text_provider import task_instructions
+from conftest import PRODUCT_ROOT
+from test_api import create_project, registered_client
+from test_generation_canvas import connection, node
+
+
+def test_video_draft_uses_the_same_order_and_inputs_as_the_quote():
+    prompt = "让 @[node:referenceB] 中的主人公复原木匣，动作参考 @[node:move]。"
+    source = node("clip", "config", "修复木匣", generationMode="video", composerContent=prompt)
+    media = {"videoInputMode": "reference", "referenceImageNodeIds": ["referenceB", "referenceA"], "referenceVideoNodeId": "move"}
+    payload = {"task": "video_prompt", "prompt": prompt, "videoPromptInputs": media}
+    data = {"nodes": [source, node("referenceA", "image", "木匣外形", storageKey="asset-a"),
+        node("referenceB", "image", "修复师", storageKey="asset-b"), node("move", "video", "修复动作", storageKey="asset-c"),
+        node("script", "text", "本镜剧本", content="取下搭扣，再扶正盒盖。"), node("draft", "text", "视频提示词"), node("video", "video", "成片")],
+        "connections": [connection(identifier, "clip") for identifier in ("script", "referenceA", "referenceB", "move")]}
+    options = composition_options(payload)
+    _, _, draft = _canvas_composition_snapshot(data, "clip", prompt, "draft", ready_videos={}, historical_sources={}, **options)
+    _, _, quote = _canvas_composition_snapshot(data, "clip", prompt, "video", ready_videos={}, historical_sources={},
+                                               **{**options, "output_type": "video"})
+    freeze_prompt_review(payload, source, draft)
+    assert draft["reviewInputDigest"] == review_input_digest(source, quote)
+    assert draft["prompt"] == quote["prompt"] and "取下搭扣" in draft["prompt"]
+    assert [(r["reference"], r["title"]) for r in draft["videoPromptAssets"]] == [
+        ("@视频1", "修复动作"), ("@图片1", "修复师"), ("@图片2", "木匣外形")]
+    instructions = model_input(payload, source, draft, 0)
+    assert "@图片2" in instructions and "asset-a" not in instructions and "node:referenceB" not in instructions
+    assert '"label": "文本1", "title": "本镜剧本"' in instructions
+    assert "0 张可查看的图片" in instructions
+
+
+def test_draft_rejects_unconnected_video_before_submitting_text():
+    payload = {"task": "video_prompt", "videoPromptInputs": {"videoInputMode": "edit", "referenceVideoNodeId": "source"}}
+    with pytest.raises(AppError, match="已连接"):
+        freeze_prompt_review(payload, {}, {"sourcePrompt": "修改袖口", "inputs": []})
+
+
+def test_image_draft_passes_the_selected_canvas_dimensions_to_the_text_model():
+    prompt = "生成一张横幅海岸环境照片。"
+    payload = {"task": "image_prompt", "prompt": prompt}
+    source = node("still", "config", "环境图", generationMode="image", composerContent=prompt, imageWidth=2048, imageHeight=1152)
+    data = {"nodes": [source, node("draft", "text", "图片提示词")], "connections": [connection("still", "draft")]}
+    _, _, draft = _canvas_composition_snapshot(data, "still", prompt, "draft", ready_videos={}, historical_sources={},
+                                               **composition_options(payload))
+    assert "2048×1152 像素（宽×高）" in model_input(payload, source, draft, 0)
+    del source["metadata"]["imageHeight"]
+    assert "像素（宽×高）" not in model_input(payload, source, draft, 0)
+    data["nodes"].append(node("actor", "image", "角色原图", storageKey="role-asset"))
+    data["connections"].append(connection("actor", "still"))
+    _, _, with_image = _canvas_composition_snapshot(data, "still", prompt, "draft", ready_videos={}, historical_sources={},
+                                                    **composition_options(payload))
+    assert "未获文字证实的外观" in model_input(payload, source, with_image, 0)
+    assert "未获文字证实的外观" not in model_input(payload, source, with_image, 1)
+
+
+@pytest.mark.parametrize("task,kind,visible_images,expected", [
+    ("image_prompt", "characterImage", 0, True), ("image_prompt", "characterImage", 1, False),
+    ("image_prompt", "sceneImage", 0, False), ("image_prompt", "shotImage", 0, False),
+    ("image_prompt", "propImage", 0, False), ("character", "characterImage", 0, False),
+    ("video_prompt", "characterImage", 0, False),
+])
+def test_skin_colour_reminder_only_applies_to_a_character_image_without_visible_references(task, kind, visible_images, expected):
+    prompt = "采用用户提供的设定。"
+    payload = {"task": task, "prompt": prompt}
+    source = node("source", "config", "人物设定", dramaTask=kind)
+    inputs = [{"nodeId": "optional-picture", "label": "图片1", "title": "已连接的图片", "type": "image"}]
+    composition = {"inputs": inputs, "prompt": prompt}
+    assert ("本次肤色以文字为依据" in model_input(payload, source, composition, visible_images)) == expected
+
+
+def test_reference_and_frame_validation():
+    assets = {"videoPromptAssets": [{"reference": "@图片1", "role": "首帧"}, {"reference": "@图片2", "role": "尾帧"}]}
+    text = "@图片1作为首帧。手臂将信封向前送出。@图片2作为尾帧。"
+    assert media_prompt_error("video_prompt", text, "", assets) is None
+    assert media_prompt_error("video_prompt", text.replace("作为首帧。", "参考外形。"), "", assets)[0] == "VIDEO_PROMPT_FRAME_ROLE_CHANGED"
+    assert media_prompt_error("video_prompt", text + "@音频1提供配乐。", "", assets)[0] == "TEXT_REFERENCE_CHANGED"
+    assert media_prompt_error("video_prompt", text.replace("@图片2", "@图片3"), "", assets)[0] == "TEXT_REFERENCE_CHANGED"
+    assert media_prompt_error("video_prompt", "首帧采用图片 1。@Image 2 as the last frame.", "", assets) is None
+    assert media_prompt_error("video_prompt", "@视频 4规定运动轨迹。", "采用@视频 4的运动轨迹", {})[0] == "VIDEO_PROMPT_REFERENCE_UNBOUND"
+    with pytest.raises(AppError, match="尚未分配"):
+        check_source_references("按照@图 3和@视频1提供的演示运动。", assets["videoPromptAssets"])
+    assert media_prompt_error("image_prompt", "@[node:referenceA]", "", {})[0] == "TEXT_PROMPT_BODY_INVALID"
+    assert _format_result("video_prompt", {"text": text}) == text
+
+
+@pytest.mark.parametrize("with_end", [False, True])
+def test_video_user_message_contains_only_the_selected_frame_bindings(with_end):
+    prompt = "窗前的人抬起下巴望向屋外，随后停在窗边。"
+    source = node("clip", "config", "窗前", generationMode="video", composerContent=prompt)
+    options = {"firstFrameNodeId": "begin"}
+    frames = [node("begin", "image", "窗前起点", storageKey="begin-image")]
+    if with_end:
+        options["lastFrameNodeId"] = "end"
+        frames.append(node("end", "image", "窗前落点", storageKey="end-image"))
+    payload = {"task": "video_prompt", "prompt": prompt, "videoPromptInputs": options}
+    data = {"nodes": [source, *frames, node("draft", "text", "提示词")],
+            "connections": [connection(frame["id"], "clip") for frame in frames] + [connection("clip", "draft")]}
+    _, _, draft = _canvas_composition_snapshot(data, "clip", prompt, "draft", ready_videos={}, historical_sources={},
+                                               **composition_options(payload))
+    freeze_prompt_review(payload, source, draft)
+    message = model_input(payload, source, draft, 0)
+    assert prompt in message and message.count("@图片1作为首帧。") == 1
+    assert ("@图片2作为尾帧。" in message) == with_end
+    assert ("尾帧" in message) == with_end
+    assert "从本镜原文与已连接资料中确定实际出场的人物、道具、地点和动作" in message
+
+
+def test_video_preview_order_for_uploaded_assets(live_service, sample_input_media):
+    client, _ = registered_client(live_service)
+    with closing(client):
+        project_id = create_project(client)["project"]["id"]
+        assets = []
+        for path, mime in (sample_input_media["image"], (PRODUCT_ROOT / "frontend/public/sceneturn/icon.png", "image/png")):
+            response = client.post(f"/projects/{project_id}/assets", files={"file": (path.name, path.read_bytes(), mime)})
+            response.raise_for_status()
+            assets.append(response.json()["asset"]["id"])
+    payload = {"task": "video_prompt", "prompt": "先展示纹样，再依次展示配色。", "videoPromptInputs": {
+        "videoInputMode": "reference", "referenceImageNodeIds": ["c", "b", "a"]}}
+    composition = {"sourcePrompt": payload["prompt"], "inputs": [{"nodeId": node_id, "storageKey": asset_id, "type": "image",
+        "label": f"图{index}", "title": "参考样张"} for index, (node_id, asset_id) in enumerate(zip("abc", [assets[0], assets[1], assets[0]]), 1)]}
+    freeze_prompt_review(payload, {}, composition)
+    engine = create_engine("sqlite:///" + str(sqlite_database_path(live_service.data_dir)))
+    with Session(engine) as session:
+        project = session.get(Project, project_id)
+        assert _video_preview_images(session, project, payload, composition, 1) == [assets[0]]
+    engine.dispose()
+    assert [item.get("previewImageNumber") for item in composition["videoPromptAssets"]] == [1, None, 1]
+
+
+@pytest.mark.parametrize("mode,rule", [("text", "滴答"), ("frames", "作为尾帧"), ("reference", "格线"), ("edit", "遮挡"), ("extend", "往后延长")])
+def test_selected_mode_receives_its_own_directing_example(mode, rule):
+    instructions = text_instruction("video_prompt", {}, video_mode=mode)
+    assert text_prompt_version("video_prompt", {}) == VIDEO_PROMPT_VERSION
+    assert instructions.count(skin_reference("video")) == 1
+    assert instructions.index(skin_reference("video")) < instructions.index("name: sd25-pe")
+    assert skin_reference("character") not in instructions
+    assert "sd25-pe" in instructions and rule in instructions
+    assert ("只让靠窗椅背" in instructions) == (mode == "edit")
+    assert "只用于制作那张静帧" in instructions and "都延续到剪切点" in instructions
+
+
+def test_only_video_task_accepts_media_roles():
+    with pytest.raises(ValidationError):
+        TextCreate.model_validate({"sceneId": "s", "sourceNodeId": "i", "outputNodeId": "o", "prompt": "修复", "task": "text",
+                                   "operationId": "op", "expectedRevision": 1, "videoPromptInputs": {"videoInputMode": "edit"}})
+
+
+@pytest.mark.parametrize("mode", ["text", "frames", "reference", "edit", "extend"])
+def test_example_comparison_changes_only_the_selected_example(mode):
+    from app.services.prompts.sd25_pe import EXAMPLE_END, EXAMPLE_START, _DIRECTORY
+
+    production = task_instructions("video_prompt", video_mode=mode)
+    comparison = task_instructions("video_prompt", video_mode=mode, include_video_examples=False)
+    example = (_DIRECTORY / "references" / "examples" / f"{mode}.md").read_text(encoding="utf-8")
+    assert production.count(example) == 1
+    assert production.replace("\n" + "\n".join((EXAMPLE_START, example, EXAMPLE_END)), "") == comparison
+    with pytest.raises(ValidationError):
+        TextCreate.model_validate({"sceneId": "s", "sourceNodeId": "i", "outputNodeId": "o", "prompt": "修复",
+            "task": "video_prompt", "operationId": "op", "expectedRevision": 1, "includeVideoExamples": False})

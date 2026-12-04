@@ -52,6 +52,11 @@ PUBLIC_MATERIAL_ERRORS = {
     "VIDEO_FRAMES_UNCONFIRMED": "请先确认本段分镜图片。",
     "VIDEO_FRAME_NOT_READY": "本段仍有分镜图片在制作中。",
     "STORYBOARD_EXISTING_FRAME_CHANGED": "复用的图片版本已有更新，请重新确认。",
+    "MODEL_CONFIGURATION_CHANGED": "模型配置已变化，请在模型设置中核对个人 API Key 后继续当前任务。",
+    "MODEL_NOT_CONFIGURED": "请在模型设置中填写所选供应商的个人 API Key。",
+    "MODEL_PRICE_NOT_CONFIGURED": "请在模型设置中核对并保存所选模型的费率。",
+    "TEXT_NOT_CONFIGURED": "请在模型设置中填写个人 DeepSeek API Key。",
+    "TEXT_PERSONAL_CONFIGURATION_REQUIRED": "请在模型设置中填写个人 API Key 后继续当前任务。",
 }
 
 
@@ -96,6 +101,8 @@ def public_material_generation(value, artifacts=None):
     visible_input = {key: source[key] for key in ("model", "duration", "resolution", "ratio", "count", "audio") if key in source}
     request = source.get("request") or {}
     summary = request.get("shotSummary")
+    if request.get("videoArtifactNodeId") and isinstance(source.get("prompt"), str):
+        visible_input["generationPrompt"] = source["prompt"]
     if summary is None and artifacts is not None:
         artifact = artifacts.get((value["sceneId"], request.get("videoArtifactNodeId")))
         if artifact and artifact[0] == request.get("videoArtifactHash"):

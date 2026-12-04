@@ -28,7 +28,7 @@ def test_actual_http_unconfigured_platform_stays_unsubmitted_and_new_limits_use_
     with closing(registered_client(live_service)[0]) as client:
         envelope = create_project(client)
         response, payload = create_run(client, envelope, executor="platform", delivery_mode="professional")
-        assert response.status_code == 402 and response.json()["error"]["code"] == "TEXT_BILLING_NOT_CONFIGURED"
+        assert response.status_code == 503 and response.json()["error"]["code"] == "TEXT_NOT_CONFIGURED"
         limits = _new_run_limits(RunCreate.model_validate(payload))
         engine = create_engine(f"sqlite:///{live_service.data_dir / 'sceneturn.sqlite3'}")
         with Session(engine) as session:

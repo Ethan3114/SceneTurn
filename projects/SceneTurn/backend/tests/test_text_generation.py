@@ -23,7 +23,8 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.models import Base, Budget, Project
 from app.services.generation import _canvas_composition
-from app.services.text_generation import _reserve
+from app.services.projects import lock_write
+from app.services.text_generation import reserve_text_budget, settle_text_budget
 from app.services.text_provider import MODEL, RESULTS, cost_micros, current_price, task_instructions
 from conftest import FRONTEND_ORIGIN, PRODUCT_ROOT, LiveService, stop_process
 from test_api import create_project, error_code, registered_client, scene_id
@@ -39,6 +40,7 @@ class TextTestService:
         self.process = None
         self.log = None
         self.starts = 0
+        self.worker_enabled = False
         self.temp = self.directory / "tmp"
         self.temp.mkdir()
         with socket.socket() as listener:
@@ -55,7 +57,7 @@ class TextTestService:
         environment = os.environ.copy()
         environment.update(
             SCENETURN_DATA_DIR=str(self.data_dir), SCENETURN_TMP_DIR=str(self.directory / "media"),
-            SCENETURN_TEXT_ADMIN_EMAIL=self.admin_email, SCENETURN_WORKER_ENABLED="false",
+            SCENETURN_TEXT_ADMIN_EMAIL=self.admin_email, SCENETURN_WORKER_ENABLED=str(self.worker_enabled).lower(),
             SCENETURN_FRONTEND_ORIGIN=FRONTEND_ORIGIN, TMPDIR=str(self.temp),
             XDG_CACHE_HOME=str(self.directory / "cache"), PYTHONPYCACHEPREFIX=str(self.directory / "pycache"),
         )
@@ -120,7 +122,9 @@ def empty_generation_state(service):
     assert database_rows(service, "SELECT spent_cents,reserved_cents,text_spent_micros,text_reserved_micros FROM budgets WHERE id='global'") == [(0, 0, 0, 0)]
 
 
-def test_revoked_admin_keeps_real_login_and_loses_text_spending_after_restart(tmp_path):
+@pytest.mark.parametrize("profile,provider,unconfigured_code", [("deepseek-flash", "deepseek", "TEXT_NOT_CONFIGURED"),
+    ("qwen-flash", "aliyun-qwen", "MODEL_NOT_CONFIGURED")])
+def test_personal_configuration_and_queue_survive_restart_but_rotated_key_requires_resubmission(tmp_path, profile, provider, unconfigured_code):
     service = TextTestService(tmp_path)
     try:
         service.start()
@@ -129,22 +133,37 @@ def test_revoked_admin_keeps_real_login_and_loses_text_spending_after_restart(tm
             assert registered.status_code == 201
             owner_id = registered.json()["user"]["id"]
             envelope = text_canvas(client)
-            payload = text_request(envelope)
-            assert client.get("/settings/text").json()["canManage"] is True
-            assert error_code(generate(client, envelope, payload), 503) == "TEXT_NOT_CONFIGURED"
+            payload = text_request(envelope, modelProfileId=profile)
+            provider_url = f"/settings/model-providers/{provider}"
+            setup = {"workspaceId": "owner-workspace", "prices": {profile: {
+                "version": "测试费率", "verified": True, "cacheHitMicrosPerMillion": 100_000,
+                "cacheMissMicrosPerMillion": 1_000_000, "outputMicrosPerMillion": 3_000_000}}} if provider == "aliyun-qwen" else {}
+            assert error_code(generate(client, envelope, payload), 503) == unconfigured_code
             empty_generation_state(service)
+            assert client.put(provider_url, json={"expectedRevision": 0, "apiKey": secrets.token_urlsafe(24), **setup}).status_code == 200
+            response = generate(client, envelope, payload)
+            assert response.status_code == 201, response.text
+            job = response.json()["textGeneration"]
+            assert job["provider"] == provider and job["status"] == "queued" and job["reservedCostMicros"] > 0
+            assert client.put(provider_url, json={"expectedRevision": 1, "apiKey": secrets.token_urlsafe(24)}).status_code == 200
             service.stop()
             service.admin_email = f"new-admin-{uuid.uuid4().hex}@example.com"
+            service.worker_enabled = True
             service.start()
             authenticated = client.get("/auth/me")
             assert authenticated.status_code == 200
             assert authenticated.json()["user"]["id"] == owner_id
-            assert client.get("/settings/text").json()["canManage"] is False
-            assert error_code(client.put("/settings/text", json={"apiKey": ""}), 403) == "TEXT_SETTINGS_FORBIDDEN"
-            assert error_code(generate(client, envelope, payload), 402) == "TEXT_BILLING_NOT_CONFIGURED"
-            listed = client.get(f"/projects/{envelope['project']['id']}/text-generations")
-            assert listed.status_code == 200 and listed.json()["textGenerations"] == []
-            empty_generation_state(service)
+            configuration = next(item for item in client.get("/settings/model-providers").json()["connections"] if item["providerId"] == provider)
+            assert configuration["configured"] and configuration["canManage"]
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                loaded = client.get(f"/text-generations/{job['id']}").json()["textGeneration"]
+                if loaded["status"] != "queued":
+                    break
+                time.sleep(0.1)
+            assert loaded["status"] == "failed" and loaded["error"]["code"] == "MODEL_CONFIGURATION_CHANGED"
+            assert loaded["remoteRequestId"] is None and loaded["reservedCostMicros"] == 0
+            assert database_rows(service, "SELECT text_spent_micros, text_reserved_micros FROM budgets WHERE id=?", (f"txt:{owner_id}",)) == [(0, 0)]
     finally:
         service.stop()
 
@@ -167,26 +186,26 @@ def generate(client, envelope, payload):
     return client.post(f"/projects/{envelope['project']['id']}/text-generations", json=payload)
 
 
-def test_anonymous_cannot_read_or_update_platform_text_key(text_service):
+def test_anonymous_cannot_read_or_update_personal_text_key(text_service):
     with text_service.client() as anonymous:
         error_code(anonymous.get("/settings/text"), 401)
         error_code(anonymous.put("/settings/text", json={"apiKey": ""}), 401)
     empty_generation_state(text_service)
 
 
-def test_admin_and_normal_account_have_real_can_manage_state(text_service, text_admin):
+def test_each_account_can_manage_its_own_model_configuration(text_service, text_admin):
     ordinary, _ = registered_client(text_service)
     with closing(ordinary):
-        for client, expected in ((text_admin, True), (ordinary, False)):
+        for client in (text_admin, ordinary):
             response = client.get("/settings/text")
             assert response.status_code == 200, response.text
             settings = response.json()
             assert set(settings) == {"configured", "provider", "model", "prices", "billingPolicyConfigured", "canManage"}
-            assert settings["canManage"] is expected
+            assert settings["canManage"] is True
             assert settings["configured"] is False and settings["billingPolicyConfigured"] is False
             assert settings["provider"] == "deepseek" and settings["model"] == MODEL
             assert settings["prices"]["currency"] == "CNY" and settings["prices"]["costUnit"] == "microYuan"
-        assert error_code(ordinary.put("/settings/text", json={"apiKey": ""}), 403) == "TEXT_SETTINGS_FORBIDDEN"
+        assert error_code(ordinary.put("/settings/text", json={"apiKey": ""}), 422) == "TEXT_KEY_INVALID"
     empty_generation_state(text_service)
 
 
@@ -217,11 +236,11 @@ def test_admin_unconfigured_provider_fails_without_jobs_or_reservations(text_ser
     empty_generation_state(text_service)
 
 
-def test_normal_account_cannot_generate_until_sales_policy_is_configured(text_service):
+def test_account_without_personal_key_cannot_generate(text_service):
     ordinary, _ = registered_client(text_service)
     with closing(ordinary):
         envelope = text_canvas(ordinary)
-        assert error_code(generate(ordinary, envelope, text_request(envelope)), 402) == "TEXT_BILLING_NOT_CONFIGURED"
+        assert error_code(generate(ordinary, envelope, text_request(envelope)), 503) == "TEXT_NOT_CONFIGURED"
         assert ordinary.get(f"/projects/{envelope['project']['id']}/text-generations").json() == {"textGenerations": []}
         assert ordinary.get(f"/projects/{envelope['project']['id']}/text-usage").json()["billingPolicyConfigured"] is False
     empty_generation_state(text_service)
@@ -335,7 +354,7 @@ def test_result_schema_rejects_invalid_structure(task, invalid):
 
 
 def test_each_text_task_has_deterministic_instructions_and_schema():
-    assert set(RESULTS) == {"text", "summary", "character", "prop", "scene", "plot", "shot", "translate"}
+    assert set(RESULTS) == {"text", "summary", "character", "prop", "scene", "plot", "shot", "translate", "image_prompt", "video_prompt"}
     for task, schema in RESULTS.items():
         instructions = task_instructions(task)
         assert json.dumps(schema.model_json_schema(), ensure_ascii=False) in instructions
@@ -360,28 +379,41 @@ def test_cost_calculation_keeps_micro_yuan_precision(hit, miss, output, expected
     assert cost_micros(hit, miss, output, price) == expected
 
 
-@pytest.mark.parametrize("spent,reserved,text_spent,text_reserved,remaining", [(1, 0, 0, 0, 10000), (0, 1, 0, 0, 10000), (0, 0, 1, 0, 19999), (0, 0, 0, 19999, 1)])
-def test_text_reservation_shares_real_sqlite_budget_with_media(tmp_path, spent, reserved, text_spent, text_reserved, remaining):
+@pytest.mark.parametrize("text_spent,text_reserved", [(0, 0), (19999, 0), (0, 19999)])
+def test_text_reservation_and_settlement_are_isolated_by_owner(tmp_path, text_spent, text_reserved):
     engine = create_engine(f"sqlite:///{tmp_path / 'budget.sqlite3'}")
     with ExitStack() as cleanup:
         cleanup.callback(engine.dispose)
         Base.metadata.create_all(engine)
         factory = sessionmaker(engine)
         settings = Settings(budget_cents=2, worker_enabled=False)
+        owner, neighbor = str(uuid.uuid4()), str(uuid.uuid4())
+        budget_id, neighbor_budget_id = f"txt:{owner}", f"txt:{neighbor}"
+        remaining = 20000 - text_spent - text_reserved
         with factory.begin() as session:
-            session.add(Budget(id="global", limit_cents=2, spent_cents=spent, reserved_cents=reserved, text_spent_micros=text_spent, text_reserved_micros=text_reserved))
+            session.add(Budget(id="global", limit_cents=2, spent_cents=1, reserved_cents=1))
+            session.add(Budget(id=budget_id, limit_cents=2, text_spent_micros=text_spent, text_reserved_micros=text_reserved))
         with factory.begin() as session:
-            _reserve(session, remaining, settings)
+            lock_write(session)
+            assert reserve_text_budget(session, remaining, settings, owner) == budget_id
+            assert reserve_text_budget(session, 1, settings, neighbor) == neighbor_budget_id
         with factory() as session:
-            record = session.get(Budget, "global")
-            assert (record.spent_cents + record.reserved_cents) * 10000 + record.text_spent_micros + record.text_reserved_micros == 20000
+            lock_write(session)
+            record = session.get(Budget, budget_id)
+            assert record.text_spent_micros + record.text_reserved_micros == 20000
             assert record.text_reserved_micros == text_reserved + remaining
             with pytest.raises(AppError) as failure:
-                _reserve(session, 1, settings)
+                reserve_text_budget(session, 1, settings, owner)
             assert failure.value.code == "BUDGET_EXCEEDED"
             session.rollback()
+        with factory.begin() as session:
+            lock_write(session)
+            assert settle_text_budget(session, budget_id, remaining, 1) == 1
         with factory() as session:
-            assert session.get(Budget, "global").text_reserved_micros == text_reserved + remaining
+            assert session.get(Budget, budget_id).text_reserved_micros == text_reserved
+            assert session.get(Budget, budget_id).text_spent_micros == text_spent + 1
+            assert session.get(Budget, neighbor_budget_id).text_reserved_micros == 1
+            assert session.get(Budget, "global").text_reserved_micros == 0
 
 
 def test_parallel_real_budget_reservations_cannot_exceed_limit(tmp_path):
@@ -391,12 +423,12 @@ def test_parallel_real_budget_reservations_cannot_exceed_limit(tmp_path):
         Base.metadata.create_all(engine)
         factory = sessionmaker(engine)
         settings = Settings(budget_cents=1, worker_enabled=False)
-        with factory.begin() as session:
-            session.add(Budget(id="global", limit_cents=1))
+        owner = str(uuid.uuid4())
 
         def reserve():
             with factory.begin() as session:
-                _reserve(session, 6000, settings)
+                lock_write(session)
+                reserve_text_budget(session, 6000, settings, owner)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(reserve), executor.submit(reserve)]
@@ -404,5 +436,5 @@ def test_parallel_real_budget_reservations_cannot_exceed_limit(tmp_path):
         assert sum(error is None for error in errors) == 1
         assert [error.code for error in errors if error is not None] == ["BUDGET_EXCEEDED"]
         with factory() as session:
-            record = session.get(Budget, "global")
+            record = session.get(Budget, f"txt:{owner}")
             assert record.text_reserved_micros == 6000 and record.spent_cents == record.reserved_cents == record.text_spent_micros == 0

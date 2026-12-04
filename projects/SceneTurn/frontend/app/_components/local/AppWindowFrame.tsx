@@ -1,14 +1,15 @@
 'use client';
 
 import React, { createContext, PointerEvent, Suspense, useEffect, useRef, useState } from 'react';
-import { usePathname, useSearchParams } from 'next/navigation';
+import { useLocale } from 'next-intl';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 
 import AppNavigation, { useNativeWindow } from './AppNavigation';
 import ProjectCodexChat from './ProjectCodexChat';
 import MaterialChat from '@/app/_features/material-workspace/MaterialChat';
 import { useMaterialWorkspace } from '@/app/_features/material-workspace/store';
 import SceneTurnAiSettingsCenter from './SceneTurnAiSettingsCenter';
-import { stripLocaleFromPath } from '@/app/_utils/localePaths';
+import { getLocalizedPath, stripLocaleFromPath } from '@/app/_utils/localePaths';
 import { isAssetWorkspaceOpen, useEditorStore } from '@/app/_store/useEditorStore';
 import { usePlayerStore } from '@/app/_store/usePlayerStore';
 
@@ -26,6 +27,8 @@ function OpenRequestedCodexChat({ onOpen }: { onOpen: (open: boolean) => void })
 
 export default function AppWindowFrame({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const locale = useLocale();
+  const router = useRouter();
   const pathWithoutLocale = stripLocaleFromPath(pathname || '/');
   const [showChat, setShowChat] = useState(false);
   const materialScope = useMaterialWorkspace((state) => state.scope);
@@ -52,7 +55,7 @@ export default function AppWindowFrame({ children }: { children: React.ReactNode
 
   const openSettings = () => {
     if (window.sceneturn) setShowSettings(true);
-    else window.location.assign('/zh-CN/settings/wan');
+    else router.push(getLocalizedPath(locale, '/settings/models'));
   };
 
   const closeChat = () => {

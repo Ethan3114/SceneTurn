@@ -111,7 +111,8 @@ def video_request(frozen_input: dict) -> dict:
         if has_video and "reference_image" in kinds:
             reference_subject = "视频1及参考图片"
         instructions["reference"] = f"以{reference_subject}为参考生成画面。"
-    payload = {"model": MODEL, "input": {"prompt": instructions.get(mode, "") + frozen_input["prompt"]},
+    prompt = frozen_input["prompt"] if frozen_input.get("reviewedPromptTaskId") else instructions.get(mode, "") + frozen_input["prompt"]
+    payload = {"model": MODEL, "input": {"prompt": prompt},
         "parameters": {"resolution": frozen_input["resolution"], "duration": frozen_input["duration"],
             "ratio": frozen_input.get("ratio", "16:9"), "audio": bool(frozen_input.get("audio", True)),
             "prompt_extend": bool(frozen_input.get("promptExtend", False)), "watermark": False}}

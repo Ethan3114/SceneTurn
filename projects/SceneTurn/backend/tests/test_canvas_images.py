@@ -66,7 +66,10 @@ def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, s
         fetched = owner.get(f"/connections/images/{job['id']}/references/{asset_id}/content", headers=headers)
         assert fetched.status_code == 200 and hashlib.sha256(fetched.content).digest() == hashlib.sha256(reference).digest()
         assert owner.get(f"/projects/{project}/codex-images").json() == {"jobs": []}
-        assert owner.get(path).json()["jobs"][0]["status"] == "submitting"
+        saved_job = owner.get(path).json()["jobs"][0]
+        assert saved_job["status"] == "submitting"
+        assert saved_job["referenceAssets"] == [
+            {"assetId": asset_id, "name": reference_path.name, "sha256": hashlib.sha256(reference).hexdigest()}]
         with sqlite3.connect(live_service.data_dir / "sceneturn.sqlite3") as database:
             assert database.execute("SELECT run_id, submitted_at FROM image_jobs WHERE id=?", (job["id"],)).fetchone() == (None, None)
 

@@ -226,7 +226,8 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
   const visiblePrompt = prompt.replace(/@\[node:([^\]]+)\]/g, (_, id: string) => '@' + (videoMentionLabels.get(id) ?? connectedNodes.find((item) => item.id === id)?.title ?? '素材'));
   const textCount = Array.from(visiblePrompt).length + linkedMedia.reduce((total, item) => total + (item.type === 'text' ? Array.from(item.text ?? '').length : 0), 0);
   const actionId = task.kind === 'text' ? 'text-generation-start' : task.id === 'join' ? 'generation-join' : task.kind === 'image' ? 'image-generation-prepare' : 'generation-quote';
-  const actionLabel = task.kind === 'text' ? `生成${task.label}` : task.id === 'join' ? '拼接成片' : task.kind === 'image' ? '核对生图内容' : '核对生成内容';
+  const actionLabel = task.kind === 'text' ? `生成${task.label}` : task.id === 'join' ? '拼接成片'
+    : task.kind === 'image' ? '使用文字模型撰写图片提示词' : '使用文字模型撰写视频提示词 · sd25-pe';
   return (
     <div ref={panelRef} className="canvas-config-card" data-testid="generation-config" data-kind={task.id === 'join' ? 'join' : task.kind} data-with-references={positionedReferences || undefined} data-canvas-no-zoom onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()} onKeyDown={(event) => {
     if (event.key === 'Escape' && openMenu) {

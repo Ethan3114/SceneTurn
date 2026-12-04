@@ -38,6 +38,12 @@ test('桌面模型目录、项目默认值与账号隔离', async ({ page, brows
   const path = `/zh-CN/settings/models?projectId=${id}`;
   await page.goto(path);
   await expect(page.getByRole('heading', { name: '模型设置' })).toBeVisible();
+  const connections = page.getByRole('region', { name: '我的 API' });
+  await connections.getByRole('button', { name: '配置 DeepSeek API' }).click();
+  await expect(connections.getByTestId('text-api-key')).toHaveValue('');
+  await connections.getByRole('button', { name: '配置 阿里云百炼 · 千问 API' }).click();
+  await expect(connections.getByLabel('API Key', { exact: true })).toHaveValue('');
+  await expect(connections.getByLabel('北京业务空间 ID')).toBeVisible();
   const models = page.getByRole('region', { name: '模型目录' });
   await expect(models.getByText('DeepSeek Flash', { exact: true })).toBeVisible();
   await expect(models.getByText('Qwen3.8 Flash', { exact: true })).toBeVisible();

@@ -11,8 +11,8 @@ from app.material_models import MaterialConversation, MaterialMessage
 from app.material_schemas import material_request_payload
 from app.image_models import ImageAccount, ImageJob
 from app.media_models import MediaSequence
-from app.models import Canvas, Generation, Operation, ProviderSettings, TextProviderSettings, User
-from app.services.providers import LEGACY_DEFAULTS, project_defaults, registry_view
+from app.models import Canvas, Generation, Operation, ProviderSettings, User
+from app.services.providers import LEGACY_DEFAULTS, connection as model_connection, project_defaults, registry_view
 from app.services.projects import get_operation, iso_timestamp, lock_write, payload_digest, require_project, require_revision, require_scene, save_operation
 from app.services.image_queue import public_job
 from app.services.material_delivery import public_director_brief, public_material_error, public_node, public_run
@@ -81,11 +81,10 @@ def capabilities(session, owner_id, project_id=None, settings=None, selection=No
     user = session.get(User, owner_id)
     chosen = {**(project_defaults(require_project(session, project_id, owner_id)) if project_id else LEGACY_DEFAULTS), **(selection or {})}
     if chosen == LEGACY_DEFAULTS:
-        text = session.get(TextProviderSettings, "platform")
+        text = model_connection(session, owner_id, "deepseek")
         video = session.get(ProviderSettings, owner_id)
         accounts = session.scalars(select(ImageAccount).where(ImageAccount.owner_id == owner_id)).all() if inspect(session.get_bind()).has_table("image_accounts") else []
-        authorized = bool(settings.text_admin_email) and user.email.casefold() == settings.text_admin_email.strip().casefold()
-        return {"text": bool(text and text.api_key_encrypted and authorized), "textModel": "deepseek-flash", "image": len(accounts) == 3,
+        return {"text": bool(text and text.api_key_encrypted), "textModel": "deepseek-flash", "image": len(accounts) == 3,
             "imageModel": "sensenova-u1.5-fast", "video": bool(video and video.api_key_encrypted),
             "videoModel": video.model if video else "wan3.0-video", "modelSelection": chosen}
     catalog = registry_view(session, user, settings, project_id)

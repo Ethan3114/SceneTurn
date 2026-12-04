@@ -1,1 +1,1 @@
-export { default } from '@/app/_components/workbench/TextSettingsPage';
+export { default } from '@/app/[locale]/settings/text/page';

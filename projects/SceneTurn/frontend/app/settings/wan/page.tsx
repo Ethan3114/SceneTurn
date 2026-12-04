@@ -1,1 +1,1 @@
-export { default } from '@/app/_components/workbench/WanSettingsPage';
+export { default } from '@/app/[locale]/settings/wan/page';

@@ -73,6 +73,18 @@
 }
 
 .fmv-video-review-inputs [role="alert"] { color: #efb1b4; }
+.fmv-video-review-inputs textarea {
+  width: 100%;
+  min-height: 180px;
+  padding: 12px;
+  resize: vertical;
+  border: 1px solid #535353;
+  border-radius: 8px;
+  background: #111;
+  color: #f7f7f7;
+  font: inherit;
+  line-height: 1.65;
+}
 .fmv-video-review-actions {
   display: flex;
   align-items: center;

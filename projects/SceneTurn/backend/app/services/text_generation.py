@@ -14,25 +14,19 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.core.security import decode_secret
-from app.models import Asset, Budget, Canvas, Operation, Project, TextGeneration, TextProviderSettings, TextUsageLedger, User
-from app.services.material_references import validate_reference_assets
+from app.db import poll_worker_database
+from app.models import Asset, Budget, Canvas, Operation, Project, TextGeneration, TextUsageLedger, User
+from app.services.canvas_video_inputs import requested_media
+from app.services.material_references import IMAGE_MIME_TYPES, validate_reference_assets
 from app.services.media import resolve_asset_path
+from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, video_prompt_mode
+from app.services.prompt_body_validation import media_prompt_error
 from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest
 from app.services.projects import iso_timestamp, lock_write, record_project_version, require_project
-from app.services.prompts.text import PROMPT_VERSION
-from app.services.text_provider import MODEL, RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
-from app.services.providers import connection as model_connection, freeze_selection, frozen_key, project_defaults
+from app.services.prompts.text import text_prompt_version
+from app.services.text_provider import RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
+from app.services.providers import freeze_selection, frozen_key
 from app.services.qwen import complete_qwen, endpoint as qwen_endpoint, request_body as qwen_request_body
-
-
-def is_text_admin(user: User, settings: Settings) -> bool:
-    return bool(settings.text_admin_email) and user.email.casefold() == settings.text_admin_email.strip().casefold()
-
-
-def require_text_admin(user: User, settings: Settings) -> None:
-    if not is_text_admin(user, settings):
-        raise AppError(402, "TEXT_BILLING_NOT_CONFIGURED", "平台Token销售计费策略尚未配置，当前仅开放管理员开发验证")
 
 
 def text_view(job: TextGeneration) -> dict:
@@ -63,14 +57,28 @@ def require_text_job(session: Session, identifier: str, owner_id: str) -> TextGe
     return job
 
 
-def _reserve(session: Session, amount: int, settings: Settings) -> None:
+def reserve_text_budget(session: Session, amount: int, settings: Settings, owner_id: str) -> str:
+    # 调用方在写入锁内创建账户和预留记录。
+    budget_id = f"txt:{owner_id}"
+    if session.get(Budget, budget_id) is None:
+        session.add(Budget(id=budget_id, limit_cents=settings.budget_cents))
+        session.flush()
+    total = Budget.text_spent_micros + Budget.text_reserved_micros + amount
     result = session.execute(update(Budget).where(
-        Budget.id == "global",
-        (Budget.spent_cents + Budget.reserved_cents) * 10000 + Budget.text_spent_micros + Budget.text_reserved_micros + amount <= Budget.limit_cents * 10000,
-        (Budget.spent_cents + Budget.reserved_cents) * 10000 + Budget.text_spent_micros + Budget.text_reserved_micros + amount <= settings.budget_cents * 10000,
+        Budget.id == budget_id,
+        total <= Budget.limit_cents * 10000,
+        total <= settings.budget_cents * 10000,
     ).values(text_reserved_micros=Budget.text_reserved_micros + amount))
     if result.rowcount != 1:
-        raise AppError(402, "BUDGET_EXCEEDED", "本次文本请求将超过累计验证预算，已停止新增收费请求")
+        raise AppError(402, "BUDGET_EXCEEDED", "本次文本请求将超过你的累计预算，已停止新增收费请求")
+    return budget_id
+
+
+def settle_text_budget(session: Session, budget_id: str, reserved: int, actual: int):
+    return session.execute(update(Budget).where(Budget.id == budget_id, Budget.text_reserved_micros >= reserved).values(
+        text_reserved_micros=Budget.text_reserved_micros - reserved,
+        text_spent_micros=Budget.text_spent_micros + actual,
+    )).rowcount
 
 
 def _settle(session: Session, job: TextGeneration, actual: int, usage: dict | None = None) -> None:
@@ -78,26 +86,42 @@ def _settle(session: Session, job: TextGeneration, actual: int, usage: dict | No
         return
     if actual < 0 or actual > job.reserved_cost_micros:
         raise AppError(409, "TEXT_COST_OUT_OF_BOUNDS", "供应商费用超出已保存的预留上界，原预留继续保留并等待核实")
-    changed = session.execute(update(Budget).where(Budget.id == "global", Budget.text_reserved_micros >= job.reserved_cost_micros).values(
-        text_reserved_micros=Budget.text_reserved_micros - job.reserved_cost_micros,
-        text_spent_micros=Budget.text_spent_micros + actual,
-    ))
-    if changed.rowcount != 1:
+    budget_id = job.input_json.get("textBudgetId", "global")
+    if settle_text_budget(session, budget_id, job.reserved_cost_micros, actual) != 1:
         raise AppError(409, "TEXT_BUDGET_INCONSISTENT", "文本费用预留与账目不一致，已终止结算")
     job.reserved_cost_micros = 0
     job.cost_micros = actual
     job.usage_json = {**(usage or {}), "settled": True}
 
 
-def text_instruction(task: str, source: dict) -> str:
+def text_instruction(task: str, source: dict, instruction: str = "", reference_count: int = 0, video_mode: str = "text") -> str:
     metadata = source.get("metadata", {})
     if task == "text" and metadata.get("generationMode") == "text" and (source["type"] == "text" or metadata.get("scriptVersion") == "legacy"):
         return '根据用户指令和参考素材完成写作或翻译。仅返回形如 {"text":"正文"} 的 JSON 对象，正文保留要求的结构。'
-    return task_instructions(task)
+    return task_instructions(task, instruction, reference_count, image_kind=metadata.get("dramaTask"), video_mode=video_mode)
+
+
+def _video_preview_images(session: Session, project: Project, payload: dict, composition: dict, limit: int) -> list[str]:
+    inputs = {item["nodeId"]: item for item in composition["inputs"]}
+    selected = []
+    media = requested_media(payload.get("videoPromptInputs") or {})
+    for (kind, node_id), description in zip(media, composition["videoPromptAssets"], strict=True):
+        if kind == "reference_video":
+            continue
+        item = inputs[node_id]
+        identifier = item.get("storageKey") or item["assetId"]
+        asset = session.scalar(select(Asset).where(Asset.id == identifier, Asset.owner_id == project.owner_id, Asset.project_id == project.id))
+        if asset is None:
+            raise AppError(422, "MATERIAL_REFERENCE_ASSET_INVALID", "参考图片不属于当前用户与项目")
+        if identifier in selected:
+            description["previewImageNumber"] = selected.index(identifier) + 1
+        elif len(selected) < limit and asset.mime_type in IMAGE_MIME_TYPES:
+            selected.append(identifier)
+            description["previewImageNumber"] = len(selected)
+    return selected
 
 
 def create_text_job(session: Session, project_id: str, user: User, payload: dict, settings: Settings) -> TextGeneration:
-    require_text_admin(user, settings)
     lock_write(session)
     project = require_project(session, project_id, user.id)
     if payload.get("modelProfileId") is None:
@@ -111,18 +135,17 @@ def create_text_job(session: Session, project_id: str, user: User, payload: dict
         raise AppError(409, "PROJECT_REVISION_CONFLICT", "项目已有新编辑，请保存并重新提交文本任务")
     selection = freeze_selection(session, user.id, project, "text", payload.get("modelProfileId"))
     qwen = selection["providerId"] == "aliyun-qwen"
-    provider = model_connection(session, user.id, "aliyun-qwen") if qwen else session.get(TextProviderSettings, "platform")
-    if provider is None or not provider.api_key_encrypted:
-        raise AppError(503, "TEXT_NOT_CONFIGURED", "平台管理员尚未配置DeepSeek API Key")
-    translating = payload["task"] == "translate"
-    source, source_digest, composition = _canvas_composition(session, project, payload["sceneId"], payload["sourceNodeId"], payload["prompt"], payload["outputNodeId"], generation_mode="text", output_type="text", text_image_input=qwen or translating)
+    source, source_digest, composition = _canvas_composition(session, project, payload["sceneId"], payload["sourceNodeId"], payload["prompt"],
+        payload["outputNodeId"], **composition_options(payload, qwen))
+    freeze_prompt_review(payload, source, composition)
     reference_ids = [item.get("storageKey") or item.get("assetId") for item in composition["inputs"] if item["type"] == "image"]
-    references = validate_reference_assets(session, project, reference_ids, settings) if reference_ids and not translating else []
+    previews = _video_preview_images(session, project, payload, composition, selection["capabilities"]["maxReferences"]) if qwen and payload["task"] == "video_prompt" else reference_ids
+    references = validate_reference_assets(session, project, previews, settings) if previews and qwen and payload["task"] != "translate" else []
     maximum = payload.get("maxTokens") or settings.text_max_output_tokens
     if maximum > settings.text_max_output_tokens:
         raise AppError(422, "TEXT_OUTPUT_LIMIT", "本次输出Token上限超过平台配置")
-    instruction = text_instruction(payload["task"], source)
-    messages = [{"role": "system", "content": instruction}, {"role": "user", "content": payload["prompt"] if translating else composition["prompt"]}]
+    instruction = text_instruction(payload["task"], source, payload["prompt"], len(reference_ids), video_prompt_mode(payload))
+    messages = [{"role": "system", "content": instruction}, {"role": "user", "content": model_input(payload, source, composition, len(references))}]
     input_upper_bound = sum(len(item["content"].encode("utf-8")) for item in messages) + 1024
     qwen_body = qwen_request_body(messages, maximum) if qwen else None
     if qwen:
@@ -133,8 +156,17 @@ def create_text_job(session: Session, project_id: str, user: User, payload: dict
     reserved = cost_micros(0, input_upper_bound, maximum, upper_price)
     if reserved > settings.max_generation_cents * 10000:
         raise AppError(422, "TEXT_COST_LIMIT", "本次文本费用上界超过单次最高费用")
-    _reserve(session, reserved, settings)
-    job = TextGeneration(owner_id=user.id, project_id=project_id, scene_id=payload["sceneId"], source_node_id=payload["sourceNodeId"], output_node_id=payload["outputNodeId"], operation_id=payload["operationId"], task=payload["task"], project_revision=project.revision, source_digest=source_digest, input_json={**composition, "request": payload, "messages": messages, "maxTokens": maximum, "maxAttempts": 1, "promptVersion": PROMPT_VERSION, "inputTokenUpperBound": input_upper_bound, "providerRevision": provider.updated_at, "price": selection["price"] if qwen else current_price(time.time()), **({"textProviderSnapshot": selection, "requestBody": qwen_body, "providerEndpoint": qwen_endpoint(selection["workspaceId"], selection["region"])} if qwen else {})}, provider="aliyun-qwen" if qwen else "deepseek", model=selection["model"], reserved_cost_micros=reserved, status="queued", usage_json={}, events_json=[])
+    budget_id = reserve_text_budget(session, reserved, settings, user.id)
+    inputs = {**composition, "request": payload, "messages": messages, "maxTokens": maximum, "maxAttempts": 1,
+        "promptVersion": text_prompt_version(payload["task"], source), "inputTokenUpperBound": input_upper_bound,
+        "providerRevision": selection["connectionRevision"], "textProviderSnapshot": selection, "textBudgetId": budget_id,
+        "price": selection["price"] if qwen else current_price(time.time())}
+    if qwen:
+        inputs.update(requestBody=qwen_body, providerEndpoint=qwen_endpoint(selection["workspaceId"], selection["region"]))
+    job = TextGeneration(owner_id=user.id, project_id=project_id, scene_id=payload["sceneId"], source_node_id=payload["sourceNodeId"],
+        output_node_id=payload["outputNodeId"], operation_id=payload["operationId"], task=payload["task"], project_revision=project.revision,
+        source_digest=source_digest, input_json=inputs, provider=selection["providerId"], model=selection["model"],
+        reserved_cost_micros=reserved, status="queued", usage_json={}, events_json=[])
     session.add(job)
     session.flush()
     session.add(Operation(owner_id=user.id, project_id=project_id, operation_id=payload["operationId"], kind="text.generate", payload_hash=digest(payload), response_json={"textGenerationId": job.id}))
@@ -220,7 +252,7 @@ def _format_result(task: str, parsed: dict) -> str:
     return f"{TITLES[task]}\n{parsed['text']}" if task in TITLES else parsed["text"]
 
 
-def parse_text_completion(task: str, source_prompt: str, response: Completion) -> tuple[dict | None, str | None, tuple[str, str] | None]:
+def parse_text_completion(task: str, source_prompt: str, response: Completion, composition: dict | None = None) -> tuple[dict | None, str | None, tuple[str, str] | None]:
     choice = response.choices[0]
     if choice.finish_reason != "stop" or choice.message.tool_calls:
         return None, None, ("TEXT_RESULT_INCOMPLETE", "供应商没有返回完整的纯文本结果，真实Token和费用已记录")
@@ -230,6 +262,8 @@ def parse_text_completion(task: str, source_prompt: str, response: Completion) -
         return None, None, ("TEXT_RESULT_INVALID", "真实文本结果未通过结构校验，原始输出及Token费用继续保留")
     if task == "translate" and Counter(COMPOSER_REFERENCE.findall(result["text"])) != Counter(COMPOSER_REFERENCE.findall(source_prompt)):
         return None, None, ("TEXT_REFERENCE_CHANGED", "译文中的素材引用发生变化，已保留原提示词")
+    if error := media_prompt_error(task, result.get("text", ""), source_prompt, composition or {}):
+        return None, None, error
     return result, _format_result(task, result), None
 
 
@@ -247,7 +281,7 @@ def _save_completion(session: Session, job: TextGeneration, response: Completion
     job.partial_text = response.choices[0].message.content or ""
     _settle(session, job, actual, {**usage, "price": job.input_json["price"], "costEstimate": True})
     session.add(TextUsageLedger(generation_id=job.id, owner_id=job.owner_id, project_id=job.project_id, remote_request_id=response.id, provider=job.provider, model=response.model, input_tokens=job.input_tokens, output_tokens=job.output_tokens, total_tokens=job.total_tokens, cache_hit_tokens=response.usage.prompt_cache_hit_tokens, cache_miss_tokens=response.usage.prompt_cache_miss_tokens, cost_micros=actual, price_json=job.input_json["price"]))
-    result, output, error = parse_text_completion(job.task, job.input_json["sourcePrompt"], response)
+    result, output, error = parse_text_completion(job.task, job.input_json["sourcePrompt"], response, job.input_json)
     if error is not None:
         job.status, job.error_code, job.error_message = "failed", *error
         return
@@ -273,33 +307,32 @@ async def _run_text(settings: Settings, factory: sessionmaker, worker_id: str, i
         if job is None or job.status != "queued":
             session.rollback()
             return
-        owner = session.get(User, job.owner_id)
-        if owner is None or not is_text_admin(owner, settings):
+        project = require_project(session, job.project_id, job.owner_id)
+        snapshot = job.input_json.get("textProviderSnapshot")
+        if not snapshot or (snapshot.get("providerId"), snapshot.get("model")) != (job.provider, job.model):
             _settle(session, job, 0)
-            job.status, job.error_code, job.error_message = "interrupted", "TEXT_BILLING_NOT_CONFIGURED", "当前账号已不具备平台文本验证权限，未提交的费用预留已释放"
+            job.status, job.error_code, job.error_message = "interrupted", "TEXT_PERSONAL_CONFIGURATION_REQUIRED", "请配置你的模型凭据后重新生成，原任务尚未提交，费用预留已释放"
             job.finished_at, job.updated_at = time.time(), time.time()
             session.commit()
             return
-        project = require_project(session, job.project_id, job.owner_id)
-        snapshot = job.input_json.get("textProviderSnapshot")
-        qwen = bool(snapshot and snapshot["providerId"] == "aliyun-qwen")
-        provider = model_connection(session, job.owner_id, "aliyun-qwen") if qwen else session.get(TextProviderSettings, "platform")
-        if provider is None or provider.updated_at != job.input_json["providerRevision"] or project.revision != job.project_revision:
+        qwen = snapshot["providerId"] == "aliyun-qwen"
+        if project.revision != job.project_revision:
             _settle(session, job, 0)
-            job.status, job.error_code, job.error_message = "interrupted", "TEXT_INPUT_CHANGED", "提交前项目或平台模型配置已变化，请重新提交当前输入"
-            job.finished_at = time.time()
+            job.status, job.error_code, job.error_message = "interrupted", "TEXT_INPUT_CHANGED", "提交前项目已变化，请重新提交当前输入"
+            job.finished_at, job.updated_at = time.time(), time.time()
             session.commit()
             return
-        _, source_digest, _ = _canvas_composition(session, project, job.scene_id, job.source_node_id, job.input_json["sourcePrompt"], job.output_node_id, generation_mode="text", output_type="text", text_image_input=qwen or job.task == "translate")
+        _, source_digest, _ = _canvas_composition(session, project, job.scene_id, job.source_node_id, job.input_json["sourcePrompt"],
+            job.output_node_id, **composition_options(job.input_json["request"], qwen))
         if source_digest != job.source_digest:
             _settle(session, job, 0)
             job.status, job.error_code, job.error_message = "interrupted", "TEXT_INPUT_CHANGED", "提交前来源或引用已变化，请重新提交当前输入"
             session.commit()
             return
+        key = frozen_key(session, job.owner_id, snapshot, settings)
         job.status, job.lease_owner, job.lease_expires_at = "submitting", worker_id, time.time() + settings.text_timeout + 60
         job.started_at, job.updated_at = time.time(), time.time()
         job.input_json = {**job.input_json, "price": snapshot["price"] if qwen else current_price(time.time()), "submittedAt": iso_timestamp(time.time())}
-        key = frozen_key(session, job.owner_id, snapshot, settings) if qwen else decode_secret(provider.api_key_encrypted, settings)
         messages, maximum = job.input_json["messages"], job.input_json["maxTokens"]
         references = job.input_json.get("imageReferences", [])
         if references:
@@ -349,17 +382,22 @@ async def _run_text(settings: Settings, factory: sessionmaker, worker_id: str, i
         session.commit()
 
 
+def _next_text_generation(factory: sessionmaker) -> str | None:
+    with factory() as session:
+        lock_write(session)
+        expired = session.scalars(select(TextGeneration).where(TextGeneration.status.in_(["submitting", "running"]), or_(TextGeneration.lease_expires_at.is_(None), TextGeneration.lease_expires_at < time.time()))).all()
+        for job in expired:
+            job.status, job.error_code, job.error_message = "submission_unknown", "TEXT_SUBMISSION_UNKNOWN", "服务重启后原文本请求结果待核实，预留继续保留，系统不会自动重发"
+            job.updated_at = time.time()
+        identifier = session.scalar(select(TextGeneration.id).where(TextGeneration.status == "queued").order_by(TextGeneration.created_at).limit(1))
+        session.commit()
+        return identifier
+
+
 async def text_worker_loop(settings: Settings, factory: sessionmaker, stop_event: asyncio.Event) -> None:
     worker_id = str(uuid.uuid4())
     while not stop_event.is_set():
-        with factory() as session:
-            lock_write(session)
-            expired = session.scalars(select(TextGeneration).where(TextGeneration.status.in_(["submitting", "running"]), or_(TextGeneration.lease_expires_at.is_(None), TextGeneration.lease_expires_at < time.time()))).all()
-            for job in expired:
-                job.status, job.error_code, job.error_message = "submission_unknown", "TEXT_SUBMISSION_UNKNOWN", "服务重启后原文本请求结果待核实，预留继续保留，系统不会自动重发"
-                job.updated_at = time.time()
-            identifier = session.scalar(select(TextGeneration.id).where(TextGeneration.status == "queued").order_by(TextGeneration.created_at).limit(1))
-            session.commit()
+        identifier = await poll_worker_database(_next_text_generation, factory)
         if identifier is not None:
             try:
                 await _run_text(settings, factory, worker_id, identifier)

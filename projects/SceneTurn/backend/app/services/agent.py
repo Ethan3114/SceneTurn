@@ -6,32 +6,35 @@ import uuid
 
 from pydantic import ValidationError
 from jsonpointer import JsonPointer, JsonPointerException
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent_models import AgentCall, AgentRun, AgentStep
 from app.agent_schemas import AgentDecision, MaterialPlanningDecision, PlanningDecision, ReportedCodexUsage, RunCreate, RunRetryUnknown, RunLimitExtension, StepDecision
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
-from app.core.security import decode_secret
+from app.db import poll_worker_database
 from app.creative_artifacts import ARTIFACT_CONTRACT_VERSION, SUPPORTED_ARTIFACT_CONTRACT_VERSIONS, artifact_model
-from app.models import Budget, BudgetReservation, Canvas, Generation, Project, TextProviderSettings, User, new_id
+from app.models import BudgetReservation, Canvas, Generation, Project, User, new_id
 from app.services.agent_provider import DEFAULT_AGENT_PROTOCOL, JSON_AGENT_PROTOCOL, MATERIAL_JSON_AGENT_PROTOCOL, MATERIAL_NATIVE_AGENT_PROTOCOL, THINKING_JSON_PROTOCOLS, SUPPORTED_JSON_PROTOCOLS, SUPPORTED_NATIVE_PROTOCOLS, SUPPORTED_PLATFORM_PROTOCOLS, agent_business_tools, agent_request_body, agent_response_schema, agent_tools, complete_agent, decode_platform_message, decode_structured_scene_closure, is_json_protocol, json_syntax_details, provider_endpoint
 from app.services.context import retrieve_context, source_scope
 from app.services.connections import require_image_connection
+from app.services.material_references import adopted_image_references
+from app.services.prompts.creative_skills import material_creative_skill_prompt
 from app.services.projects import get_operation, iso_timestamp, lock_write, payload_digest, require_project, require_revision, require_scene, save_operation
 from app.services.prompts.agent import PROMPT_VERSION, agent_prompt, codex_prompt, json_agent_prompt, material_json_agent_prompt, material_planning_prompt, material_scene_artifact_prompt, native_agent_prompt
-from app.services.text_generation import _reserve, require_text_admin
+from app.services.text_generation import reserve_text_budget, settle_text_budget
 from app.services.text_provider import MODEL, TextProviderFailure, complete_text, cost_micros, current_price, model_aliases, peak_price
 from app.services.agent_provider import MATERIAL_STRUCTURED_RECOVERY_ROLES, native_batch_ids
 from app.services.prompts.agent import material_structured_artifact_prompt
-from app.services.providers import connection as model_connection, freeze_selection, frozen_key, profile as model_profile, project_defaults
+from app.services.providers import freeze_selection, frozen_key, profile as model_profile, project_defaults
 from app.services.qwen import MODEL as QWEN_MODEL, complete_qwen, endpoint as qwen_endpoint, request_body as qwen_request_body
 from app.tools.project_tools import LEGACY_TOOL_CATALOG_VERSION, TOOL_CATALOG_VERSION, WORKSPACE_TOOL_CATALOG_VERSION, MATERIAL_TOOL_CATALOG_VERSION, MATERIAL_ROLES, PROJECT_ROLE_TOOLS, SCENE_ROLES, READ_TOOLS, ROLE_TOOLS, _read_artifact, check_codex_connection, execute_tool, require_canvas, role_catalog, tool_catalog, validate_artifacts
 from app.tools.project_tools import MATERIAL_SOP_TOOL_CATALOG_VERSION, MATERIAL_CATALOG_VERSIONS
 
 
 TERMINAL = {"completed", "failed", "stopped", "submission_unknown"}
+TEXT_CONFIGURATION_ERRORS = {"TEXT_PERSONAL_CONFIGURATION_REQUIRED", "MODEL_CONFIGURATION_CHANGED"}
 
 
 def _json_repair_info(call: AgentCall) -> dict | None:
@@ -164,7 +167,8 @@ def run_view(session: Session, run: AgentRun, settings: Settings | None = None) 
     reservations = session.scalars(select(BudgetReservation).where(BudgetReservation.id.in_([call.id for call in calls]))).all() if calls else []
     project = require_project(session, run.project_id, run.owner_id)
     retryable = _retryable_unknown_call(session, run, project.revision)
-    can_resume = (_recoverable_native_batch(session, run, project.revision) is not None
+    can_resume = (run.status == "conflict" and run.error_code in TEXT_CONFIGURATION_ERRORS
+        or _recoverable_native_batch(session, run, project.revision) is not None
         or _recoverable_plain_read(session, run, project) is not None
         or _recoverable_native_format(session, run, project.revision) is not None
         or _recoverable_scope_read(session, run, project.revision) is not None
@@ -232,6 +236,28 @@ def _new_run_limits(body: RunCreate) -> dict:
     return limits
 
 
+def _refresh_text_selection(session: Session, run: AgentRun, project: Project) -> None:
+    model = _run_model(run)
+    if model not in {MODEL, QWEN_MODEL}:
+        return
+    snapshot = run.limits_json.get("textProviderSnapshot") or {}
+    identifier = snapshot.get("profileId") or run.limits_json.get("modelSelection", {}).get("text") or ("qwen-flash" if model == QWEN_MODEL else MODEL)
+    selection = freeze_selection(session, run.owner_id, project, "text", identifier)
+    if selection["model"] != model:
+        raise AppError(409, "AGENT_MODEL_CONFLICT", "任务原模型无法继续执行，请保留当前结果并创建新任务")
+    run.limits_json = {**run.limits_json, "textProviderSnapshot": selection}
+
+
+def _run_text_snapshot(run: AgentRun, model: str) -> dict:
+    snapshot = run.limits_json.get("textProviderSnapshot")
+    if not snapshot:
+        raise AppError(409, "TEXT_PERSONAL_CONFIGURATION_REQUIRED", "请配置你的模型凭据后恢复任务，已完成的产物继续保留")
+    provider = "aliyun-qwen" if model == QWEN_MODEL else "deepseek"
+    if (snapshot.get("model"), snapshot.get("providerId")) != (model, provider):
+        raise AppError(409, "AGENT_MODEL_CONFLICT", "任务保存的供应商与模型不匹配，请使用正确模型重新提交")
+    return snapshot
+
+
 def create_run(session: Session, project_id: str, user: User, body: RunCreate, settings: Settings, *, commit: bool = True) -> AgentRun:
     if commit:
         lock_write(session)
@@ -284,17 +310,11 @@ def create_run(session: Session, project_id: str, user: User, body: RunCreate, s
             require_image_connection(session, user.id, project.id)
         if not model_profile(selected_models["video"], "video")["capabilities"]["lastFrame"]:
             raise AppError(422, "MODEL_LAST_FRAME_UNSUPPORTED", "请选择支持固定首尾帧的素材视频模型")
-    text_selection = None
-    if body.executor == "platform":
-        require_text_admin(user, settings)
-        text_selection = freeze_selection(session, user.id, project, "text", selected_models["text"])
-        provider = session.get(TextProviderSettings, "platform") if text_selection["providerId"] == "deepseek" else model_connection(session, user.id, "aliyun-qwen")
-        if provider is None or not provider.api_key_encrypted:
-            raise AppError(503, "TEXT_NOT_CONFIGURED", "平台管理员尚未配置DeepSeek API Key")
     if body.limits.max_tokens > settings.text_max_output_tokens or body.limits.max_cost_micros > settings.max_generation_cents * 10000:
         raise AppError(422, "AGENT_LIMIT_EXCEEDED", "任务限制超过平台允许范围")
     limits = {**_new_run_limits(body), "modelSelection": selected_models}
-    if text_selection and text_selection["providerId"] == "aliyun-qwen":
+    if body.executor == "platform":
+        text_selection = freeze_selection(session, user.id, project, "text", selected_models["text"])
         limits.update(model=text_selection["model"], textProviderSnapshot=text_selection)
     run = AgentRun(owner_id=user.id, project_id=project_id, scene_id=body.scene_id, branch_id=body.branch_id,
                    controller_node_id=body.controller_node_id, operation_id=body.operation_id, role=body.role,
@@ -456,6 +476,9 @@ def resume_run(session: Session, project_id: str, run_id: str, owner_id: str, op
             run.turn_id = None
             run.lease_owner, run.lease_expires_at = None, None
             run.result_json = {**(run.result_json or {}), "codexResumeOperationId": operation_id}
+    if run.executor == "platform" and not session.scalar(select(AgentCall.id).where(AgentCall.run_id == run.id,
+            AgentCall.status.in_(["ready", "response_received"]), AgentCall.usage_json["toolExecutionDone"].as_boolean().is_not(True)).limit(1)):
+        _refresh_text_selection(session, run, project)
     run.stop_requested, run.project_revision = 0, expected_revision
     run.status, run.error_code, run.error_message = ("queued" if run.executor == "platform" else "waiting_connection"), None, None
     run.finished_at, run.updated_at = None, time.time()
@@ -470,7 +493,6 @@ def resume_run(session: Session, project_id: str, run_id: str, owner_id: str, op
 def retry_unknown_run(session: Session, project_id: str, run_id: str, user: User, body: RunRetryUnknown, settings: Settings) -> AgentRun:
     lock_write(session)
     run = require_run(session, project_id, run_id, user.id)
-    require_text_admin(user, settings)
     payload = {"runId": run_id, **body.model_dump(by_alias=True)}
     if get_operation(session, user.id, project_id, body.operation_id, "agent.retry_unknown", payload) is not None:
         return run
@@ -482,6 +504,7 @@ def retry_unknown_run(session: Session, project_id: str, run_id: str, user: User
     count = session.scalar(select(func.count()).select_from(AgentCall).where(AgentCall.run_id == run.id))
     if body.max_steps < run.limits_json["maxSteps"] or count >= body.max_steps:
         raise AppError(422, "AGENT_STEP_LIMIT", "确认的请求上限必须保留已有授权且允许下一次请求")
+    _refresh_text_selection(session, run, project)
     confirmation = {"callId": call.id, "operationId": body.operation_id, "projectRevision": project.revision,
         "originalProjectRevision": call.input_json["projectRevision"], "previousMaxSteps": run.limits_json["maxSteps"], "maxSteps": body.max_steps, "payload": payload}
     run.limits_json = {**run.limits_json, "maxSteps": body.max_steps,
@@ -505,7 +528,6 @@ def retry_unknown_run(session: Session, project_id: str, run_id: str, user: User
 def extend_run_limit(session: Session, project_id: str, run_id: str, user: User, body: RunLimitExtension, settings: Settings) -> AgentRun:
     lock_write(session)
     run = require_run(session, project_id, run_id, user.id)
-    require_text_admin(user, settings)
     payload = {"runId": run_id, **body.model_dump(by_alias=True)}
     if get_operation(session, user.id, project_id, body.operation_id, "agent.extend_limit", payload) is not None:
         return run
@@ -518,6 +540,7 @@ def extend_run_limit(session: Session, project_id: str, run_id: str, user: User,
         raise AppError(409, "AGENT_LIMIT_EXTENSION_UNAVAILABLE", "当前任务没有可增加请求次数的暂停记录")
     if body.max_steps <= max(len(calls), run.limits_json["maxSteps"]):
         raise AppError(422, "AGENT_LIMIT_EXTENSION_INVALID", "确认的请求上限必须高于已执行次数及原上限")
+    _refresh_text_selection(session, run, project)
     if run.error_code == "AGENT_NATIVE_CORRECTION_LIMIT":
         _record_material_json_format_retry(run, calls[-1], body.operation_id, with_extension=True)
     extension = {"operationId": body.operation_id, "previousMaxSteps": run.limits_json["maxSteps"], "maxSteps": body.max_steps, "payload": payload}
@@ -538,9 +561,9 @@ def _settle_call(session: Session, call: AgentCall, actual: int, usage: dict) ->
         raise AppError(409, "AGENT_BUDGET_INCONSISTENT", "模型调用费用预留状态无效")
     if actual < 0 or actual > reservation.reserved_micros:
         raise AppError(409, "AGENT_COST_OUT_OF_BOUNDS", "供应商用量超出预留上界，保留原预留等待核实")
-    changed = session.execute(update(Budget).where(Budget.id == "global", Budget.text_reserved_micros >= reservation.reserved_micros).values(text_reserved_micros=Budget.text_reserved_micros - reservation.reserved_micros, text_spent_micros=Budget.text_spent_micros + actual))
-    if changed.rowcount != 1:
-        raise AppError(409, "AGENT_BUDGET_INCONSISTENT", "模型调用费用与主预算不一致")
+    budget_id = reservation.details_json.get("textBudgetId", "global")
+    if settle_text_budget(session, budget_id, reservation.reserved_micros, actual) != 1:
+        raise AppError(409, "AGENT_BUDGET_INCONSISTENT", "模型调用费用与预算账户不一致")
     reservation.cost_micros, reservation.reserved_micros, reservation.status = actual, 0, "settled"
     reservation.updated_at = time.time()
     reservation.details_json = {**reservation.details_json, "usage": usage, "remoteRequestId": call.remote_request_id}
@@ -1027,6 +1050,13 @@ def _run_model(run: AgentRun) -> str:
     return run.limits_json.get("model", MODEL) if run.limits_json.get("providerProtocol") in SUPPORTED_JSON_PROTOCOLS else MODEL
 
 
+def _material_step_skills(run: AgentRun, step: AgentStep, context: dict) -> str:
+    references = [*run.limits_json.get("materialContext", {}).get("referenceAssets", []),
+                  *context.get("adoptedImageReferences", [])]
+    reference_count = len({item["assetId"] for item in references})
+    return material_creative_skill_prompt(step.role, run.goal + "\n" + step.instruction, reference_count)
+
+
 def _validate_frozen_model(run: AgentRun, call: AgentCall) -> None:
     body = call.input_json.get("requestBody", {})
     requested = call.input_json.get("model", body.get("model", MODEL))
@@ -1050,6 +1080,8 @@ def _native_messages(run: AgentRun, step: AgentStep | None, role: str, context: 
         system = native_agent_prompt(role, not run.plan_json, run.limits_json.get("deliveryMode", "legacy"),
                                      version if version == MATERIAL_SOP_TOOL_CATALOG_VERSION else "R1")
     if version in MATERIAL_CATALOG_VERSIONS:
+        if step is not None and not verification:
+            system += _material_step_skills(run, step, context)
         system += "\n" + run.limits_json.get("materialContext", {}).get("instructions", "")
         if version != MATERIAL_SOP_TOOL_CATALOG_VERSION and run.limits_json.get("materialContext", {}).get("scope") == "current_round":
             system += "本轮范围以materialNodes、authorizedTargetIds和createdNodeIds为准。旧计划中超出该范围的历史对象及衔接要求已经取消，直接省略；只依据当前用户目标和本轮真实产物完成岗位交付，不读取或引用其他历史对象。"
@@ -1149,6 +1181,8 @@ def _json_messages(run: AgentRun, step: AgentStep | None, role: str, context: di
         system = json_agent_prompt(role, business, planning, run.limits_json.get("deliveryMode", "legacy"), schema,
             catalog_version=TOOL_CATALOG_VERSION if catalog_version in MATERIAL_CATALOG_VERSIONS else catalog_version)
     if catalog_version in MATERIAL_CATALOG_VERSIONS:
+        if step is not None and not verification:
+            system += _material_step_skills(run, step, context)
         system += "\n素材工作范围：" + run.limits_json.get("materialContext", {}).get("instructions", "")
     messages = [{"role": "system", "content": system},
         {"role": "user", "content": json.dumps(_protocol_instruction(run, step, context, calls, completed_steps), ensure_ascii=False)}]
@@ -1557,7 +1591,6 @@ async def _execute_native_platform(settings: Settings, factory: sessionmaker, ru
             _mark_step_state(session, run, "stopped")
             session.commit()
             return
-        require_text_admin(session.get(User, run.owner_id), settings)
         project = require_project(session, run.project_id, run.owner_id)
         if project.revision != run.project_revision:
             run.status, run.error_code, run.error_message = "conflict", "REVISION_CONFLICT", "项目已有人工编辑，请读取最新版本后恢复"
@@ -1598,9 +1631,8 @@ async def _execute_native_platform(settings: Settings, factory: sessionmaker, ru
         protocol = run.limits_json["providerProtocol"]
         catalog_version = run.limits_json.get("toolCatalogVersion", LEGACY_TOOL_CATALOG_VERSION)
         model = _run_model(run)
-        text_snapshot = run.limits_json.get("textProviderSnapshot")
-        qwen = bool(text_snapshot and text_snapshot["providerId"] == "aliyun-qwen" and model == QWEN_MODEL)
-        if model != MODEL and not qwen:
+        qwen = model == QWEN_MODEL
+        if model not in {MODEL, QWEN_MODEL}:
             raise AppError(403, "MODEL_NOT_AUTHORIZED", "当前仅授权deepseek-flash发起新请求；该任务的原模型、回复和费用记录继续保留")
         review = (run.result_json or {}).get("materialReview") or {}
         if (catalog_version == MATERIAL_SOP_TOOL_CATALOG_VERSION and step is not None and step.role != "media_producer"
@@ -1622,9 +1654,8 @@ async def _execute_native_platform(settings: Settings, factory: sessionmaker, ru
                 return
         if len(calls) >= run.limits_json["maxSteps"]:
             raise AppError(409, "AGENT_STEP_LIMIT", "任务已达到确认的模型请求上限")
-        provider = model_connection(session, run.owner_id, "aliyun-qwen") if qwen else session.get(TextProviderSettings, "platform")
-        if provider is None or not provider.api_key_encrypted:
-            raise AppError(503, "TEXT_NOT_CONFIGURED", "平台文字配置尚未完成")
+        text_snapshot = _run_text_snapshot(run, model)
+        key = frozen_key(session, run.owner_id, text_snapshot, settings)
         correction = _native_correction_info(session, run, step.id if step else None, calls)
         completed = session.scalars(select(AgentStep).where(AgentStep.run_id == run.id, AgentStep.status == "completed").order_by(AgentStep.index)).all()
         current_round = run.limits_json.get("materialContext", {}).get("scope") == "current_round"
@@ -1641,6 +1672,8 @@ async def _execute_native_platform(settings: Settings, factory: sessionmaker, ru
                 from app.services.material_handoffs import adopted_material_inputs, prepare_material_handoff, read_material_handoff
                 context["adoptedHandoff"] = (prepare_material_handoff(session, run, step, canvas) if step is not None
                     else adopted_material_inputs(session, run, canvas, run.target_ids_json))
+                if step is not None and role == "storyboarder":
+                    context["adoptedImageReferences"] = adopted_image_references(session, run, context["adoptedHandoff"])
                 if protocol == MATERIAL_JSON_AGENT_PROTOCOL and step is not None:
                     context["adoptedHandoffArtifacts"] = read_material_handoff(session, run, step, project,
                         context["adoptedHandoff"], settings)
@@ -1670,7 +1703,7 @@ async def _execute_native_platform(settings: Settings, factory: sessionmaker, ru
         reserved = session.scalar(select(func.coalesce(func.sum(BudgetReservation.reserved_micros), 0)).where(BudgetReservation.id.in_([call.id for call in calls])))
         if sum(call.cost_micros or 0 for call in calls) + reserved + upper > run.limits_json["maxCostMicros"]:
             raise AppError(402, "AGENT_COST_LIMIT", "本次请求将超过已确认费用限制")
-        _reserve(session, upper, settings)
+        budget_id = reserve_text_budget(session, upper, settings, run.owner_id)
         call = AgentCall(id=new_id(), run_id=run.id, step_id=step.id if step else None, role=role, provider="aliyun-qwen" if qwen else "deepseek", model=model,
             status="submitting", input_json={"protocol": protocol, "toolCatalogVersion": catalog_version,
                 "providerEndpoint": qwen_endpoint(text_snapshot["workspaceId"], text_snapshot["region"]) if qwen else provider_endpoint(protocol, structured_response=structured_schema is not None), "businessTools": business_tools,
@@ -1682,8 +1715,8 @@ async def _execute_native_platform(settings: Settings, factory: sessionmaker, ru
                 "requestBody": request_body,
                 **({"requestTimeoutSeconds": settings.text_timeout} if protocol in THINKING_JSON_PROTOCOLS else {}),
                 "maxTokens": maximum, "inputTokenUpperBound": input_upper, "price": call_price,
-                **({"textProviderSnapshot": text_snapshot} if qwen else {}),
-                "projectRevision": project.revision, "sceneId": run.scene_id, "providerRevision": provider.updated_at,
+                "textProviderSnapshot": text_snapshot,
+                "projectRevision": project.revision, "sceneId": run.scene_id, "providerRevision": text_snapshot["connectionRevision"],
                 "promptVersion": PROMPT_VERSION,
                 **({"materialRevisionOperationId": _material_revision_request(run, step.id)["operationId"]}
                     if step and _material_revision_request(run, step.id) else {}),
@@ -1691,12 +1724,12 @@ async def _execute_native_platform(settings: Settings, factory: sessionmaker, ru
                 "acknowledgedUnknownCalls": [{"callId": item["callId"], "operationId": item["operationId"]} for item in run.limits_json.get("unknownRetryConfirmations", [])], **correction})
         session.add(call)
         session.add(BudgetReservation(id=call.id, purpose="agent-model", reserved_micros=upper, cost_micros=0, status="reserved",
-            details_json={"runId": run.id, "projectId": run.project_id, "callId": call.id}))
+            details_json={"runId": run.id, "projectId": run.project_id, "callId": call.id, "textBudgetId": budget_id}))
         run.status, run.lease_owner, run.lease_expires_at = "running", worker_id, time.time() + settings.text_timeout + 60
         run.started_at, run.updated_at = run.started_at or time.time(), time.time()
         if step is not None:
             step.status = "running"
-        key, call_id = frozen_key(session, run.owner_id, text_snapshot, settings) if qwen else decode_secret(provider.api_key_encrypted, settings), call.id
+        call_id = call.id
         session.commit()
     try:
         response = await complete_qwen(key, text_snapshot["workspaceId"], text_snapshot["region"], messages, maximum, settings) if qwen else await complete_agent(key, messages, maximum, tools, planning, settings, protocol=protocol, model=model,
@@ -1770,23 +1803,20 @@ async def _execute_legacy_platform(settings: Settings, factory: sessionmaker, ru
             _mark_step_state(session, run, "stopped")
             session.commit()
             return
-        owner = session.get(User, run.owner_id)
-        require_text_admin(owner, settings)
         project = require_project(session, run.project_id, run.owner_id)
         if project.revision != run.project_revision:
             run.status, run.error_code, run.error_message = "conflict", "REVISION_CONFLICT", "项目已有人工编辑，请读取最新版本后恢复任务"
             _mark_step_state(session, run, "conflict")
             session.commit()
             return
-        provider = session.get(TextProviderSettings, "platform")
-        if provider is None or not provider.api_key_encrypted:
-            raise AppError(503, "TEXT_NOT_CONFIGURED", "平台文字配置尚未完成")
         step = _next_step(session, run)
         planning = not run.plan_json
         if not planning and step is None:
             run.status, run.finished_at = "completed", time.time()
             session.commit()
             return
+        text_snapshot = _run_text_snapshot(run, MODEL)
+        key = frozen_key(session, run.owner_id, text_snapshot, settings)
         role = run.role if planning else step.role
         if step is not None and run.plan_json[step.index].get("kind", "produce") == "verify":
             operation_id = f"agent-verify-{step.id}-{project.revision}"
@@ -1812,19 +1842,21 @@ async def _execute_legacy_platform(settings: Settings, factory: sessionmaker, ru
         spent = sum(call.cost_micros or 0 for call in previous_calls)
         if spent + upper > run.limits_json["maxCostMicros"]:
             raise AppError(402, "AGENT_COST_LIMIT", "本次模型请求将超过任务已确认的费用限制")
-        _reserve(session, upper, settings)
+        budget_id = reserve_text_budget(session, upper, settings, run.owner_id)
         call = AgentCall(id=new_id(), run_id=run.id, step_id=step.id if step else None, role=role, provider="deepseek", model=MODEL,
                          status="submitting", input_json={"messages": messages, "maxTokens": maximum, "inputTokenUpperBound": input_upper,
                          "price": current_price(time.time()), "projectRevision": project.revision, "sceneId": run.scene_id,
-                         "providerRevision": provider.updated_at, "promptVersion": PROMPT_VERSION, "planning": planning,
+                         "providerRevision": text_snapshot["connectionRevision"], "textProviderSnapshot": text_snapshot,
+                         "promptVersion": PROMPT_VERSION, "planning": planning,
                          **({key: value for key, value in repair.items() if key != "extraFieldPaths"} if repair else {})})
         session.add(call)
-        session.add(BudgetReservation(id=call.id, purpose="agent-model", reserved_micros=upper, cost_micros=0, status="reserved", details_json={"runId": run.id, "projectId": run.project_id, "callId": call.id}))
+        session.add(BudgetReservation(id=call.id, purpose="agent-model", reserved_micros=upper, cost_micros=0, status="reserved",
+            details_json={"runId": run.id, "projectId": run.project_id, "callId": call.id, "textBudgetId": budget_id}))
         run.status, run.lease_owner, run.lease_expires_at = "running", worker_id, time.time() + settings.text_timeout + 60
         run.started_at, run.updated_at = run.started_at or time.time(), time.time()
         if step is not None:
             step.status = "running"
-        key, call_id = decode_secret(provider.api_key_encrypted, settings), call.id
+        call_id = call.id
         session.commit()
     try:
         response = await complete_text(key, messages, maximum, settings)
@@ -1953,28 +1985,33 @@ async def _execute_legacy_platform(settings: Settings, factory: sessionmaker, ru
         session.commit()
 
 
+def _next_agent_run(factory: sessionmaker) -> str | None:
+    with factory() as session:
+        lock_write(session)
+        expired = session.scalars(select(AgentRun).where(AgentRun.status.in_(["running", "stopping"]), or_(AgentRun.lease_expires_at.is_(None), AgentRun.lease_expires_at < time.time()))).all()
+        for run in expired:
+            pending = session.scalars(select(AgentCall).where(AgentCall.run_id == run.id, AgentCall.status == "submitting")).all()
+            for call in pending:
+                call.status = "submission_unknown"
+            if run.executor == "codex":
+                run.status = "stopped" if run.stop_requested else "waiting_connection"
+            elif pending:
+                run.status, run.error_code, run.error_message = "submission_unknown", "AGENT_SUBMISSION_UNKNOWN", "服务重启后原模型请求结果待核实，保留预留且不会自动重发"
+            elif run.stop_requested:
+                run.status = "stopped"
+            else:
+                run.status = "queued"
+            _mark_step_state(session, run, run.status)
+            run.updated_at = time.time()
+        identifier = session.scalar(select(AgentRun.id).where(AgentRun.executor == "platform", AgentRun.status == "queued").order_by(AgentRun.created_at).limit(1))
+        session.commit()
+        return identifier
+
+
 async def agent_worker_loop(settings: Settings, factory: sessionmaker, stop_event: asyncio.Event) -> None:
     worker_id = str(uuid.uuid4())
     while not stop_event.is_set():
-        with factory() as session:
-            lock_write(session)
-            expired = session.scalars(select(AgentRun).where(AgentRun.status.in_(["running", "stopping"]), or_(AgentRun.lease_expires_at.is_(None), AgentRun.lease_expires_at < time.time()))).all()
-            for run in expired:
-                pending = session.scalars(select(AgentCall).where(AgentCall.run_id == run.id, AgentCall.status == "submitting")).all()
-                for call in pending:
-                    call.status = "submission_unknown"
-                if run.executor == "codex":
-                    run.status = "stopped" if run.stop_requested else "waiting_connection"
-                elif pending:
-                    run.status, run.error_code, run.error_message = "submission_unknown", "AGENT_SUBMISSION_UNKNOWN", "服务重启后原模型请求结果待核实，保留预留且不会自动重发"
-                elif run.stop_requested:
-                    run.status = "stopped"
-                else:
-                    run.status = "queued"
-                _mark_step_state(session, run, run.status)
-                run.updated_at = time.time()
-            identifier = session.scalar(select(AgentRun.id).where(AgentRun.executor == "platform", AgentRun.status == "queued").order_by(AgentRun.created_at).limit(1))
-            session.commit()
+        identifier = await poll_worker_database(_next_agent_run, factory)
         if identifier is not None:
             try:
                 await _execute_platform(settings, factory, identifier, worker_id)
@@ -1983,7 +2020,7 @@ async def agent_worker_loop(settings: Settings, factory: sessionmaker, stop_even
                     lock_write(session)
                     run = session.get(AgentRun, identifier)
                     if run is not None and run.status not in TERMINAL:
-                        run.status = "conflict" if error.code in {"REVISION_CONFLICT", "TARGET_CHANGED", "AGENT_ARTIFACT_CHANGED", "AGENT_ARTIFACT_NOT_READY", "AGENT_DEPENDENCY_NOT_READY", "AGENT_JSON_REPAIR_STALE"} else "failed"
+                        run.status = "conflict" if error.code in TEXT_CONFIGURATION_ERRORS | {"REVISION_CONFLICT", "TARGET_CHANGED", "AGENT_ARTIFACT_CHANGED", "AGENT_ARTIFACT_NOT_READY", "AGENT_DEPENDENCY_NOT_READY", "AGENT_JSON_REPAIR_STALE"} else "failed"
                         run.error_code, run.error_message, run.updated_at = error.code, error.message, time.time()
                         _mark_step_state(session, run, run.status)
                         session.commit()

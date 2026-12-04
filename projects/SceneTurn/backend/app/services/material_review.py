@@ -12,7 +12,7 @@ from app.models import Generation, new_id
 from app.services.connections import require_image_connection
 from app.services.image_queue import IMAGE_REQUEST_GAP_SECONDS, image_queue_awaits_result, uses_codex_image
 from app.services.projects import payload_digest, require_project, require_revision
-from app.services.material_references import frozen_reference_assets, reusable_boundary_frames, validate_reference_assets
+from app.services.material_references import frozen_reference_assets, reference_image_jobs, reusable_boundary_frames, validate_reference_assets
 from app.services.providers import LEGACY_DEFAULTS, freeze_selection
 
 
@@ -94,10 +94,7 @@ def pause_for_review(session, run, step, node, artifact, settings=None):
         adopted_visuals = {(item["runId"], item["nodeId"], item["artifactHash"]) for item in handoff if item["role"] in VISUAL_ROLES}
         approved.update(adopted_visuals)
         source_ids = {item["referenceId"] for item in artifact["sources"] if item["kind"] in {"artifact", "canvas_node"}}
-        prior_jobs = session.scalars(select(ImageJob).where(ImageJob.run_id.in_({identifier for identifier, _, _ in approved}),
-            ImageJob.owner_id == run.owner_id, ImageJob.project_id == run.project_id, ImageJob.status == "ready").order_by(ImageJob.created_at, ImageJob.id)).all()
-        prior = [item for item in prior_jobs if (item.run_id, item.node_id, item.artifact_hash) in approved and item.node_id in source_ids]
-        representatives = list({(item.node_id, item.request_json.get("referenceGroup")): item for item in reversed(prior)}.values())
+        prior, representatives = reference_image_jobs(session, run, approved, source_ids)
         selected_ids = [item["assetId"] for item in selected_references]
         exchanged_anchors = [item.asset_id for item in representatives if item.asset_id and (item.run_id, item.node_id, item.artifact_hash) in adopted_visuals]
         required_anchors = list(dict.fromkeys([*selected_ids, *exchanged_anchors]))
@@ -230,6 +227,7 @@ def public_review(session, run):
     return {"id": review["id"], "nodeId": review["nodeId"], "status": status,
         "questions": unanswered[:5], "remainingQuestions": len(unanswered),
         "imageCount": len(jobs), "images": [{"label": job.label, "width": job.request_json["width"], "height": job.request_json["height"],
+            **({"generationPrompt": job.request_json["prompt"]} if status == "pending" else {}),
             "model": job.request_json.get("modelProfile", {}).get("model", "sensenova-u1.5-fast")} for job in jobs],
         "usesProjectQuota": any(job.request_json.get("modelProfile", {}).get("providerId") == "volcengine-ark" for job in jobs),
         **({"requiresPersonalAccountConfirmation": True} if codex_images and status == "pending" else {}),

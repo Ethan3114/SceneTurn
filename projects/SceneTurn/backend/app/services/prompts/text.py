@@ -1,5 +1,16 @@
-PROMPT_VERSION = "sceneturn-text-2026-11-13-professional"
+PROMPT_VERSION = "sceneturn-text-2026-12-03-creative-skills"
+CHARACTER_SHEET_PROMPT_VERSION = "sceneturn-text-2026-12-04-character-skin"
+VIDEO_PROMPT_VERSION = "sceneturn-text-2026-12-04-sd25-skin"
 LEGACY_PROFESSIONAL_PROMPT_VERSION = "openfmv-text-2026-11-13-professional"
+
+
+def text_prompt_version(task: str, source: dict) -> str:
+    if task == "video_prompt":
+        return VIDEO_PROMPT_VERSION
+    if task == "character" or (task == "image_prompt" and source.get("metadata", {}).get("dramaTask") == "characterImage"):
+        return CHARACTER_SHEET_PROMPT_VERSION
+    return PROMPT_VERSION
+
 
 IMAGE_PROMPT_REQUIREMENTS = (
     "生图提示词必须能直接提交给模型，每个角色、场景、道具或镜头单独成篇，完整使用以下中文分段："
@@ -13,8 +24,9 @@ IMAGE_PROMPT_REQUIREMENTS = (
 )
 
 TASK_PROMPTS = {
+    "image_prompt": "将用户需求和已连接资料写成一份可直接交给图片模型的完整静帧提示词。保持角色、道具和空间关系，逐张指定参考图的用途。成品是一幅画中的可见内容。只交付本次图片的提示词正文。" + IMAGE_PROMPT_REQUIREMENTS,
     "translate": "将用户的素材提示词翻译成英文。保留内容、格式和所有 @[node:…] 引用标识。正文只包含译文。",
-    "text": "你是互动影视编剧。按用户任务与有效来源交付完整文字。剧本创作包含故事核心、人物动机和关系、场景时间地点、可拍摄动作、具体对白、互动选择及不同结果、连续性和制作要求；按清晰章节组织。用户明确要求局部修订时完成指定修订。",
+    "text": "你是互动影视编剧。按用户指定的文本类型交付。要求原著分析或分集大纲时，只交付该阶段的正文。写剧本时组织故事核心、人物动机和关系、场景时间地点、可拍摄动作及具体对白。互动剧本写明选择和不同结果。用户明确要求局部修订时完成指定修订。",
     "summary": "你是互动影视编剧。交付本集剧本摘要，分别写清故事前提、人物目标与关系、起因、冲突推进、转折、结局、互动分支及其后果、未解决悬念和连续性要求。区分已确认设定与本次创作建议，保持因果完整。",
     "character": "你是角色设计师。逐个角色给出姓名与身份、年龄、面部结构、发型、体态、服装层次、材质颜色、配饰、表情姿态和跨镜头一致性锚点，再交付该角色可独立使用的完整生图提示词。" + IMAGE_PROMPT_REQUIREMENTS,
     "prop": "你是道具设计师。逐个需要单独制作的道具写明剧情用途、形制、比例、材质、结构、表面纹理、磨损状态、操作方式、人物持握关系和连续性标记，再交付独立道具图提示词。没有需要单独出图的道具时明确说明。" + IMAGE_PROMPT_REQUIREMENTS,

@@ -69,8 +69,6 @@ export function WorkspaceShell({ user, title, children, canvas = false, monochro
       <nav aria-label="工作台导航">
         <Link href={getLocalizedPath(locale, '/projects')}>项目</Link>
         <Link href={getLocalizedPath(locale, '/settings/models')}>模型设置</Link>
-        <Link href={getLocalizedPath(locale, '/settings/text')} data-testid="text-provider-settings">文字设置</Link>
-        <Link href={getLocalizedPath(locale, '/settings/wan')} data-testid="provider-settings">视频设置</Link>
         <span className="fmv-account">{user.email}</span>
         <button type="button" data-testid="logout" onClick={endSession}>退出登录</button>
       </nav>

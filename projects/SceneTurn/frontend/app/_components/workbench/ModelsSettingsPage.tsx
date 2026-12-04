@@ -29,7 +29,8 @@ export default function ModelsSettingsPage() {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
-  const [refresh, setRefresh] = useState(0);
+  const [openProvider, setOpenProvider] = useState(searchParams.get('provider') ?? '');
+  const [providerNotice, setProviderNotice] = useState('');
   const [pickerKind, setPickerKind] = useState<ModelKind | null>(null);
   const [pickerPending, setPickerPending] = useState(false);
   const [pickerError, setPickerError] = useState('');
@@ -50,7 +51,7 @@ export default function ModelsSettingsPage() {
       if (active) { setCatalog(value); setPreferred(value.defaults); }
     }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
     return () => { active = false; };
-  }, [projectId, refresh, user]);
+  }, [projectId, user]);
 
   useEffect(() => {
     if (!pickerKind || !projectId) return;
@@ -99,14 +100,52 @@ export default function ModelsSettingsPage() {
     }
   }
 
+  function applyProviderUpdate(updated: ProviderCatalog, message: string) {
+    setCatalog((current) => current && {
+      ...current,
+      connections: updated.connections,
+      models: updated.models.map((model) => model.capabilities.localConnection
+        ? current.models.find((item) => item.id === model.id) ?? model
+        : model),
+    });
+    setProviderNotice(message);
+  }
+
   if (!user) return <main className="fmv-loading">{userError || '正在读取账号…'}</main>;
   const editorPath = getLocalizedPath(locale, '/editor');
   const projectEditor = projectId ? `${editorPath}?id=${encodeURIComponent(projectId)}` : null;
+  const connectionRows = (connections: ProviderConnection[]) => connections.map((connection) => {
+    const providerId = connection.providerId;
+    const isOpen = openProvider === providerId && connection.canManage;
+    const fieldsId = `model-provider-${providerId}`;
+    const title = providerTitles[providerId] ?? providerId;
+    return <div className="fmv-model-connection" key={providerId}>
+      <div className="fmv-model-connection-row">
+        <strong>{title}</strong>
+        <span className="fmv-muted" data-testid={providerId === 'deepseek' ? 'text-settings-status' : undefined}>{connection.configured ? '已配置' : '未配置'}</span>
+        {connection.canManage && <button type="button" aria-expanded={isOpen} aria-controls={fieldsId}
+          aria-label={`${isOpen ? '收起' : connection.configured ? '编辑' : '配置'} ${title} API`}
+          onClick={() => { setOpenProvider(isOpen ? '' : providerId); setProviderNotice(''); }}>
+          {isOpen ? '收起' : connection.configured ? '编辑 API' : '配置 API'}
+        </button>}
+      </div>
+      <div id={fieldsId} hidden={!isOpen}>
+        {isOpen && <ProviderForm key={`${providerId}:${connection.revision}`} connection={connection}
+          models={catalog?.models.filter((model) => model.providerId === providerId) ?? []} onSave={applyProviderUpdate} />}
+      </div>
+    </div>;
+  });
   return <WorkspaceShell user={user} title="模型设置" monochrome>
     <main className="fmv-models">
-      <section className="fmv-panel fmv-model-preferences">
-        <h2>项目默认模型</h2>
-        <p className="fmv-muted">默认模型用于新建生成任务，已提交的任务保留原配置。</p>
+      {catalog && <section className="fmv-panel fmv-model-services" aria-labelledby="personal-model-connections">
+        <h2 id="personal-model-connections">我的 API</h2>
+        <p className="fmv-muted">配置自己的供应商 API Key。凭据加密保存，仅对当前账号生效。</p>
+        <div className="fmv-model-connections">{connectionRows(catalog.connections)}</div>
+        {providerNotice && <p role="status" className="fmv-success">{providerNotice}</p>}
+      </section>}
+      <section className="fmv-panel fmv-model-preferences" aria-labelledby="project-model-defaults">
+        <h2 id="project-model-defaults">项目默认模型</h2>
+        <p className="fmv-muted">选择此项目新建文字、图片和视频任务时使用的模型。</p>
         <form onSubmit={(event) => { void save(event); }}>
           <label>项目<select value={projectId} disabled={saving} onChange={(event) => { setProjectId(event.target.value); setCatalog(null); setError(''); setNotice(''); }}><option value="">选择项目</option>{projects.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}</select></label>
           {preferred && catalog && projectId && <div className="fmv-model-grid">{modelKinds.map((kind) => {
@@ -143,25 +182,23 @@ export default function ModelsSettingsPage() {
           <div className="fmv-model-grid">{modelKinds.map((kind) => <section key={kind}><h3>{modelKindLabels[kind]}</h3><ul>
             {catalog.models.filter((model) => model.kind === kind).map((model) => <li key={model.id}>
               <strong>{model.label}</strong><p className="fmv-muted">{model.available ? '可选择' : model.unavailableReason || '尚未准备'}</p>
+              {model.capabilities.localConnection && !model.available && projectEditor && <Link className="fmv-settings-link fmv-model-codex" href={`${projectEditor}&connectCodex=1`}>连接个人 Codex</Link>}
               {model.kind === 'video' && <p className="fmv-muted">{model.capabilities.lastFrame ? '支持首尾帧' : '支持首帧'} · {model.capabilities.resolutions?.join(' / ')}</p>}
             </li>)}
           </ul></section>)}</div>
         </section>
-        <section className="fmv-panel fmv-model-services"><h2>服务连接</h2>
-          <div className="fmv-model-connections">{catalog.connections.map((connection) => <ProviderForm key={`${connection.providerId}:${connection.revision}`} connection={connection} models={catalog.models.filter((model) => model.providerId === connection.providerId)} onSave={() => setRefresh((value) => value + 1)} />)}</div>
-          <p className="fmv-muted">在项目的「问问 AI」连接支持图片生成的个人 Codex，连接后可在图片模型中选择。</p>
-          <Link className="fmv-settings-link" href={projectEditor ?? getLocalizedPath(locale, '/projects')}>
-            <ArrowLeft size={16} aria-hidden="true" />
-            {projectEditor ? '回到剧情画布' : '返回项目'}
-          </Link>
-        </section>
+        <Link className="fmv-settings-link fmv-models-back" href={projectEditor ?? getLocalizedPath(locale, '/projects')}>
+          <ArrowLeft size={16} aria-hidden="true" />
+          {projectEditor ? '回到剧情画布' : '返回项目'}
+        </Link>
       </> : !error && <p role="status" className="fmv-muted">正在读取模型目录…</p>}
     </main>
   </WorkspaceShell>;
 }
 
-function ProviderForm({ connection, models, onSave }: { connection: ProviderConnection; models: ModelProfile[]; onSave: () => void }) {
-  const locale = useLocale();
+type ProviderSaved = (catalog: ProviderCatalog, message: string) => void;
+
+function ProviderForm({ connection, models, onSave }: { connection: ProviderConnection; models: ModelProfile[]; onSave: ProviderSaved }) {
   const { providerId } = connection;
   const [secret, setSecret] = useState('');
   const [keys, setKeys] = useState(['', '', '']);
@@ -169,7 +206,8 @@ function ProviderForm({ connection, models, onSave }: { connection: ProviderConn
   const [entitled, setEntitled] = useState(connection.entitledModelIds);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const legacyPath = providerId === 'deepseek' ? '/settings/text' : providerId === 'aliyun-wan' ? '/settings/wan' : null;
+  const needsWorkspace = providerId === 'aliyun-qwen' || providerId === 'aliyun-wan';
+  const requiresPrice = providerId === 'aliyun-qwen' || providerId === 'volcengine-ark';
 
   async function configure(event: FormEvent) {
     event.preventDefault();
@@ -177,11 +215,11 @@ function ProviderForm({ connection, models, onSave }: { connection: ProviderConn
     setBusy(true); setError('');
     try {
       if (providerId === 'sensetime' && keys.some((key) => !key.trim())) throw new Error('请填写全部三个商汤账号的凭据');
-      await saveProviderConnection(providerId, { expectedRevision: connection.revision, apiKey: secret.trim() || undefined,
+      const updated = await saveProviderConnection(providerId, { expectedRevision: connection.revision, apiKey: secret.trim() || undefined,
         apiKeys: providerId === 'sensetime' ? keys.map((key) => key.trim()) : undefined,
-        workspaceId: workspace.trim() || undefined, entitledModelIds: providerId === 'volcengine-ark' ? entitled : undefined });
+        workspaceId: needsWorkspace ? workspace.trim() : undefined, entitledModelIds: providerId === 'volcengine-ark' ? entitled : undefined });
       setSecret(''); setKeys(['', '', '']);
-      onSave();
+      onSave(updated, `${providerTitles[providerId] ?? providerId} API 已保存`);
     } catch (problem) {
       setError(errorText(problem));
     } finally {
@@ -189,25 +227,28 @@ function ProviderForm({ connection, models, onSave }: { connection: ProviderConn
     }
   }
 
-  return <details className="fmv-model-connection">
-    <summary>{providerTitles[providerId] ?? providerId} · {connection.configured ? '已配置' : '未配置'}</summary>
-    {legacyPath ? <Link className="fmv-settings-link" href={getLocalizedPath(locale, legacyPath)}>打开服务设置</Link> : connection.canManage ? <>
+  return <div className="fmv-model-connection-editor">
       <form onSubmit={(event) => { void configure(event); }}>
-        {providerId === 'sensetime' ? keys.map((key, index) => <label key={index}>商汤 API Key {index + 1}<input type="password" required autoComplete="new-password" value={key} onChange={(event) => setKeys((current) => current.map((item, slot) => slot === index ? event.target.value : item))} /></label>) :
-          <label>API Key<input type="password" autoComplete="new-password" required={!connection.configured} value={secret} onChange={(event) => setSecret(event.target.value)} placeholder={connection.configured ? '留空保留原凭据' : '填写当前账号的供应商凭据'} /></label>}
-        {providerId === 'aliyun-qwen' && <label>北京业务空间 ID<input required value={workspace} onChange={(event) => setWorkspace(event.target.value)} /></label>}
+        {providerId === 'sensetime' && <p className="fmv-muted">商汤队列需要 3 个不同账号的 API Key，更新时请一起填写。</p>}
+        <fieldset className="fmv-model-form-fields" disabled={busy}>
+          {providerId === 'sensetime' ? keys.map((key, index) => <label key={index}>商汤 API Key {index + 1}<input type="password" required autoComplete="new-password" value={key} onChange={(event) => setKeys((current) => current.map((item, slot) => slot === index ? event.target.value : item))} /></label>) :
+            <label>API Key<input type="password" autoComplete="new-password" required={!connection.configured} data-testid={providerId === 'deepseek' ? 'text-api-key' : providerId === 'aliyun-wan' ? 'wan-key' : undefined} value={secret} onChange={(event) => setSecret(event.target.value)} placeholder={connection.configured ? '留空保留原凭据' : '粘贴供应商提供的 API Key'} /></label>}
+          {needsWorkspace && <label>北京业务空间 ID<input required autoComplete="off" data-testid={providerId === 'aliyun-wan' ? 'wan-workspace' : undefined} value={workspace} onChange={(event) => setWorkspace(event.target.value)} /></label>}
+        </fieldset>
         {models.some((model) => model.requiresEntitlement) && <fieldset><legend>账号已开通的型号</legend>{models.filter((model) => model.requiresEntitlement).map((model) => <label className="fmv-model-check" key={model.id}>
           <input type="checkbox" checked={entitled.includes(model.id)} onChange={(event) => setEntitled((values) => event.target.checked ? [...values, model.id] : values.filter((id) => id !== model.id))} />{model.label}
         </label>)}</fieldset>}
         {error && <p role="alert" className="fmv-error">{error}</p>}
-        <button type="submit" disabled={busy}>保存连接</button>
+        <button type="submit" className="fmv-primary" disabled={busy}>{busy ? '正在保存…' : '保存 API 配置'}</button>
       </form>
-      {connection.configured && providerId !== 'sensetime' && <ModelPriceForm connection={connection} models={models} onSave={onSave} />}
-    </> : <p className="fmv-muted">由平台管理员管理。</p>}
-  </details>;
+      {connection.configured && requiresPrice && <details className="fmv-model-pricing">
+        <summary>模型计费设置</summary>
+        <ModelPriceForm connection={connection} models={models} onSave={onSave} />
+      </details>}
+  </div>;
 }
 
-function ModelPriceForm({ connection, models, onSave }: { connection: ProviderConnection; models: ModelProfile[]; onSave: () => void }) {
+function ModelPriceForm({ connection, models, onSave }: { connection: ProviderConnection; models: ModelProfile[]; onSave: ProviderSaved }) {
   const [id, setId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -233,8 +274,8 @@ function ModelPriceForm({ connection, models, onSave }: { connection: ProviderCo
     }
     setBusy(true); setError('');
     try {
-      await saveProviderConnection(connection.providerId, { expectedRevision: connection.revision, prices: { ...connection.prices, [id]: price } });
-      onSave();
+      const updated = await saveProviderConnection(connection.providerId, { expectedRevision: connection.revision, prices: { ...connection.prices, [id]: price } });
+      onSave(updated, `${model.label} 价表已保存`);
     } catch (problem) {
       setError(errorText(problem));
     } finally {

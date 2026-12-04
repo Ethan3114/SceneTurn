@@ -10,6 +10,11 @@ class MediaOperation(WireModel):
     operation_id: str = Field(min_length=1, max_length=100)
 
 
+class SegmentQuote(MediaOperation):
+    reviewed_prompt_task_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reviewed_prompt: str | None = Field(default=None, min_length=1, max_length=20000)
+
+
 class SequenceSegment(WireModel):
     title: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=20000)
@@ -55,6 +60,13 @@ class FrameView(WireModel):
     height: int
 
 
+class SegmentPromptView(WireModel):
+    id: str
+    status: str
+    text: str | None
+    error: str | None
+
+
 class SegmentView(WireModel):
     key: str
     title: str
@@ -64,6 +76,7 @@ class SegmentView(WireModel):
     first_frame: FrameView
     last_frame: FrameView
     generation_ids: list[str]
+    prompt_draft: SegmentPromptView | None = None
 
 
 class SequenceView(WireModel):
@@ -120,6 +133,7 @@ class CandidateView(WireModel):
     confirmation_hash: str | None
     project_revision: int | None
     frames: list[dict]
+    reviewed_prompt: str | None = None
 
 
 class CandidateList(WireModel):

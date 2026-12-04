@@ -1,22 +1,24 @@
-import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, get_db
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.core.security import encode_secret
-from app.models import TextGeneration, TextProviderSettings, TextUsageLedger, User
+from app.models import TextGeneration, TextUsageLedger, User
+from app.provider_schemas import ModelProviderUpdate
 from app.schemas import WireModel
 from app.services.cloudbase_database import gateway_enabled
 from app.services.cloudbase_text import CloudBaseTextRepository
-from app.services.projects import lock_write, require_project
-from app.services.text_generation import apply_text_job, create_text_job, is_text_admin, require_text_job, resume_text_job, stop_text_job, text_view
+from app.services.model_provider_repository import CloudBaseModelProviderRepository
+from app.services.projects import require_project
+from app.services.providers import connection, update_provider
+from app.services.text_generation import apply_text_job, create_text_job, require_text_job, resume_text_job, stop_text_job, text_view
 from app.services.text_provider import MODEL, TaskKind, price_catalog
+from app.services.wan import MAX_REFERENCE_IMAGES
 
 
 router = APIRouter(tags=["text-generations"])
@@ -37,6 +39,14 @@ class TextSettingsView(WireModel):
     can_manage: bool
 
 
+class VideoPromptInputs(WireModel):
+    first_frame_node_id: str | None = Field(default=None, min_length=1, max_length=100)
+    last_frame_node_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reference_video_node_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reference_image_node_ids: list[Annotated[str, Field(min_length=1, max_length=100)]] | None = Field(default=None, max_length=MAX_REFERENCE_IMAGES)
+    video_input_mode: Literal["text", "reference", "edit", "extend"] | None = None
+
+
 class TextCreate(WireModel):
     model_profile_id: str | None = Field(default=None, min_length=1, max_length=100)
     scene_id: str = Field(min_length=1, max_length=100)
@@ -44,9 +54,16 @@ class TextCreate(WireModel):
     output_node_id: str = Field(min_length=1, max_length=100)
     prompt: str = Field(max_length=20000)
     task: TaskKind = "text"
+    video_prompt_inputs: VideoPromptInputs | None = None
     expected_revision: int = Field(ge=1, strict=True)
     operation_id: str = Field(min_length=1, max_length=100)
     max_tokens: int | None = Field(default=None, ge=64, le=32768, strict=True)
+
+    @model_validator(mode="after")
+    def video_inputs_require_video_prompt(self):
+        if self.video_prompt_inputs is not None and self.task != "video_prompt":
+            raise ValueError("视频素材分配仅用于视频提示词任务")
+        return self
 
 
 class TextApply(WireModel):
@@ -120,44 +137,46 @@ class TextUsageView(WireModel):
     entries: list[TextUsageEntry]
 
 
-def settings_view(session: Session, user: User) -> dict:
-    provider = session.get(TextProviderSettings, "platform")
-    return {"configured": bool(provider and provider.api_key_encrypted), "provider": "deepseek", "model": MODEL, "prices": price_catalog(), "billingPolicyConfigured": False, "canManage": is_text_admin(user, get_settings())}
+def settings_view(configured: bool) -> dict:
+    return {"configured": configured, "provider": "deepseek", "model": MODEL, "prices": price_catalog(),
+        "billingPolicyConfigured": False, "canManage": True}
 
 
 @router.get("/settings/text", response_model=TextSettingsView)
 def read_settings(user: User = Depends(current_user), session: Session = Depends(get_db)):
     settings = get_settings()
     if gateway_enabled(settings):
-        return CloudBaseTextRepository(settings).provider_settings(user.id)
-    return settings_view(session, user)
+        record = CloudBaseModelProviderRepository(settings).read(user.id).connections["deepseek"]
+        return settings_view(record.configured)
+    record = connection(session, user.id, "deepseek")
+    return settings_view(bool(record and record.api_key_encrypted))
 
 
 @router.put("/settings/text", response_model=TextSettingsView)
 def update_settings(body: TextSettingsUpdate, user: User = Depends(current_user), session: Session = Depends(get_db)):
     settings = get_settings()
-    if not is_text_admin(user, settings):
-        raise AppError(403, "TEXT_SETTINGS_FORBIDDEN", "只有平台管理员能够配置文本供应商")
     secret = body.api_key.get_secret_value().strip()
     if not 8 <= len(secret) <= 2048 or any(character.isspace() for character in secret):
         raise AppError(422, "TEXT_KEY_INVALID", "请填写完整的DeepSeek API Key")
     if gateway_enabled(settings):
-        return CloudBaseTextRepository(settings).provider_settings(user.id, secret)
-    lock_write(session)
-    provider = session.get(TextProviderSettings, "platform")
-    if provider is None:
-        provider = TextProviderSettings(id="platform", admin_owner_id=user.id)
-        session.add(provider)
-    provider.admin_owner_id, provider.provider, provider.model = user.id, body.provider, body.model
-    provider.api_key_encrypted, provider.updated_at = encode_secret(secret, settings), time.time()
-    session.commit()
-    return settings_view(session, user)
+        repository = CloudBaseModelProviderRepository(settings)
+        record = repository.read(user.id).connections["deepseek"]
+        repository.update(user, "deepseek", ModelProviderUpdate(expected_revision=record.revision, api_key=body.api_key))
+    else:
+        record = connection(session, user.id, "deepseek")
+        update_provider(session, user, "deepseek", ModelProviderUpdate(
+            expected_revision=record.revision if record else 0, api_key=body.api_key), settings)
+    return settings_view(True)
 
 
 @router.post("/projects/{project_id}/text-generations", response_model=TextJobResult, status_code=201)
 def create(project_id: str, body: TextCreate, tasks: BackgroundTasks, user: User = Depends(current_user), session: Session = Depends(get_db)):
     settings = get_settings()
     payload = body.model_dump(by_alias=True)
+    if body.video_prompt_inputs is None:
+        del payload["videoPromptInputs"]
+    else:
+        payload["videoPromptInputs"] = body.video_prompt_inputs.model_dump(by_alias=True, exclude_none=True)
     if gateway_enabled(settings):
         repository = CloudBaseTextRepository(settings)
         view, marker = repository.accept(user, project_id, payload)

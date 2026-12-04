@@ -8,7 +8,10 @@ LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
     );
 $$;
 
-CREATE OR REPLACE FUNCTION sceneturn.text_release_budget(p_reservation integer, p_actual integer) RETURNS void
+DROP FUNCTION IF EXISTS public.sceneturn_text_settings(uuid, text, text);
+DROP FUNCTION IF EXISTS public.sceneturn_text_claim(uuid, uuid, uuid, bigint, boolean, uuid, bigint, integer, text, text);
+
+CREATE OR REPLACE FUNCTION sceneturn.text_release_budget(p_budget_id text, p_reservation integer, p_actual integer) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF p_reservation < 0 OR p_actual NOT BETWEEN 0 AND p_reservation THEN
@@ -17,44 +20,10 @@ BEGIN
     UPDATE sceneturn.budgets
         SET text_reserved_micros = text_reserved_micros - p_reservation,
             text_spent_micros = text_spent_micros + p_actual
-        WHERE id = 'global' AND text_reserved_micros >= p_reservation;
+        WHERE id = p_budget_id AND text_reserved_micros >= p_reservation;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'TEXT_BUDGET_INCONSISTENT';
     END IF;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION public.sceneturn_text_settings(
-    p_actor_id uuid, p_admin_email text, p_encrypted_key text
-) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE
-    v_email text;
-    v_provider sceneturn.text_provider_settings%ROWTYPE;
-    v_can_manage boolean;
-BEGIN
-    PERFORM sceneturn.require_gateway_access();
-    SELECT email INTO v_email FROM sceneturn.users WHERE id = p_actor_id::text;
-    IF NOT FOUND THEN
-        RAISE SQLSTATE 'PT404' USING MESSAGE = 'MODEL_OWNER_NOT_FOUND';
-    END IF;
-    v_can_manage := coalesce(length(trim(p_admin_email)) > 0 AND lower(v_email) = lower(trim(p_admin_email)), false);
-    IF p_encrypted_key IS NOT NULL THEN
-        IF NOT v_can_manage THEN
-            RAISE SQLSTATE 'PT403' USING MESSAGE = 'TEXT_SETTINGS_FORBIDDEN';
-        END IF;
-        IF length(p_encrypted_key) NOT BETWEEN 100 AND 4096 OR p_encrypted_key !~ '^gAAAAA[A-Za-z0-9_-]+={0,2}$' THEN
-            RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_KEY_INVALID';
-        END IF;
-        PERFORM pg_advisory_xact_lock(8314610783521762916);
-        INSERT INTO sceneturn.text_provider_settings(id, admin_owner_id, api_key_encrypted, provider, model, updated_at)
-        VALUES ('platform', p_actor_id::text, p_encrypted_key, 'deepseek', 'deepseek-flash', extract(epoch FROM clock_timestamp()))
-        ON CONFLICT (id) DO UPDATE SET admin_owner_id = EXCLUDED.admin_owner_id, api_key_encrypted = EXCLUDED.api_key_encrypted,
-            provider = EXCLUDED.provider, model = EXCLUDED.model, updated_at = EXCLUDED.updated_at;
-    END IF;
-    SELECT * INTO v_provider FROM sceneturn.text_provider_settings WHERE id = 'platform';
-    RETURN jsonb_build_object('configured', coalesce(v_provider.api_key_encrypted <> '' AND v_provider.model = 'deepseek-flash', false),
-        'canManage', v_can_manage, 'revision', CASE WHEN v_can_manage AND v_provider.admin_owner_id = p_actor_id::text THEN v_provider.updated_at END);
 END;
 $$;
 
@@ -64,7 +33,7 @@ CREATE OR REPLACE FUNCTION public.sceneturn_text_prepare(
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_project sceneturn.projects%ROWTYPE;
-    v_provider sceneturn.text_provider_settings%ROWTYPE;
+    v_provider sceneturn.model_provider_connections%ROWTYPE;
     v_canvas jsonb;
     v_video_resources jsonb;
     v_result_sources jsonb;
@@ -74,13 +43,10 @@ BEGIN
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
-    SELECT * INTO v_provider FROM sceneturn.text_provider_settings WHERE id = 'platform' AND provider = 'deepseek'
-        AND model = 'deepseek-flash' AND api_key_encrypted <> '';
+    SELECT * INTO v_provider FROM sceneturn.model_provider_connections WHERE owner_id = p_actor_id::text
+        AND scope_key = owner_id AND provider_id = 'deepseek' AND api_key_encrypted <> '';
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT503' USING MESSAGE = 'TEXT_NOT_CONFIGURED';
-    END IF;
-    IF v_provider.admin_owner_id <> p_actor_id::text THEN
-        RAISE SQLSTATE 'PT402' USING MESSAGE = 'TEXT_BILLING_NOT_CONFIGURED';
     END IF;
     SELECT data_json::jsonb INTO v_canvas FROM sceneturn.canvases WHERE owner_id = p_actor_id::text
         AND project_id = p_project_id::text AND scene_id = p_scene_id;
@@ -116,7 +82,8 @@ BEGIN
             AND job.run_id IS NULL AND job.status = 'ready'
     )
     SELECT coalesce(jsonb_object_agg(output_id, source_id), '{}'::jsonb) INTO v_result_sources FROM source_links WHERE output_id IS NOT NULL;
-    RETURN jsonb_build_object('revision', v_project.revision, 'providerRevision', v_provider.updated_at, 'canvas', v_canvas,
+    RETURN jsonb_build_object('revision', v_project.revision, 'providerRevision', v_provider.updated_at,
+        'providerConnectionId', v_provider.id, 'providerConnectionRevision', v_provider.revision, 'canvas', v_canvas,
         'modelDefault', v_project.data_json #>> '{metadata,modelDefaults,text}',
         'videoResources', v_video_resources, 'historicalSources', v_result_sources);
 END;
@@ -163,15 +130,16 @@ DECLARE
     v_project sceneturn.projects%ROWTYPE;
     v_job sceneturn.text_generations%ROWTYPE;
     v_operation sceneturn.operations%ROWTYPE;
-    v_provider sceneturn.text_provider_settings%ROWTYPE;
+    v_provider sceneturn.model_provider_connections%ROWTYPE;
     v_canvas jsonb;
     v_input_upper integer;
     v_max_tokens integer;
     v_reserved integer;
     v_now double precision;
+    v_budget_id text := 'txt:' || p_actor_id::text;
 BEGIN
     PERFORM sceneturn.require_gateway_access();
-    IF p_task IS NULL OR p_task NOT IN ('text','translate','summary','character','prop','scene','plot','shot')
+    IF p_task IS NULL OR p_task NOT IN ('text','translate','summary','character','prop','scene','plot','shot','video_prompt','image_prompt')
         OR p_job_id IS NULL OR p_operation_id IS NULL OR length(p_operation_id) NOT BETWEEN 1 AND 100
         OR coalesce(p_payload_hash, '') !~ '^[0-9a-f]{64}$' OR coalesce(p_source_digest, '') !~ '^[0-9a-f]{64}$'
         OR p_expected_revision IS NULL OR p_expected_revision < 1 OR p_source_id IS NOT DISTINCT FROM p_output_id
@@ -181,7 +149,8 @@ BEGIN
         OR jsonb_typeof(p_frozen_input -> 'messages') IS DISTINCT FROM 'array'
         OR coalesce(p_frozen_input ->> 'maxTokens', '') !~ '^[0-9]{1,5}$'
         OR (p_frozen_input - ARRAY['inputCompositionVersion','sourcePrompt','prompt','inputs','outputNodeId',
-            'request','messages','maxTokens','maxAttempts','promptVersion','inputTokenUpperBound','providerRevision','price']) <> '{}'::jsonb THEN
+            'request','messages','maxTokens','maxAttempts','promptVersion','inputTokenUpperBound','providerRevision','price',
+            'reviewInputDigest','videoPromptAssets','imagePromptKind']) <> '{}'::jsonb THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_REQUEST_INVALID';
     END IF;
     IF jsonb_array_length(p_frozen_input -> 'messages') <> 2 OR
@@ -216,13 +185,10 @@ BEGIN
     IF v_project.revision <> p_expected_revision THEN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'PROJECT_REVISION_CONFLICT';
     END IF;
-    SELECT * INTO v_provider FROM sceneturn.text_provider_settings WHERE id = 'platform'
-        AND provider = 'deepseek' AND model = 'deepseek-flash' AND api_key_encrypted <> '';
+    SELECT * INTO v_provider FROM sceneturn.model_provider_connections WHERE owner_id = p_actor_id::text
+        AND scope_key = owner_id AND provider_id = 'deepseek' AND api_key_encrypted <> '';
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT503' USING MESSAGE = 'TEXT_NOT_CONFIGURED';
-    END IF;
-    IF v_provider.admin_owner_id <> p_actor_id::text THEN
-        RAISE SQLSTATE 'PT402' USING MESSAGE = 'TEXT_BILLING_NOT_CONFIGURED';
     END IF;
     IF v_provider.updated_at IS DISTINCT FROM p_provider_revision THEN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'TEXT_INPUT_CHANGED';
@@ -244,9 +210,9 @@ BEGIN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_COST_LIMIT';
     END IF;
     INSERT INTO sceneturn.budgets(id, limit_cents, spent_cents, reserved_cents, text_spent_micros, text_reserved_micros)
-        VALUES ('global', p_budget_limit_cents, 0, 0, 0, 0) ON CONFLICT (id) DO NOTHING;
+        VALUES (v_budget_id, p_budget_limit_cents, 0, 0, 0, 0) ON CONFLICT (id) DO NOTHING;
     UPDATE sceneturn.budgets SET text_reserved_micros = text_reserved_micros + v_reserved
-        WHERE id = 'global' AND ((spent_cents::bigint + reserved_cents) * 10000 + text_spent_micros + text_reserved_micros + v_reserved)
+        WHERE id = v_budget_id AND (text_spent_micros::bigint + text_reserved_micros + v_reserved)
             <= least(limit_cents, p_budget_limit_cents) * 10000;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT402' USING MESSAGE = 'BUDGET_EXCEEDED';
@@ -258,6 +224,8 @@ BEGIN
     ) VALUES (
         p_job_id::text, p_actor_id::text, p_project_id::text, p_scene_id, p_source_id, p_output_id, p_operation_id, p_task,
         p_expected_revision, p_source_digest, (p_frozen_input || jsonb_build_object('providerRevision', v_provider.updated_at,
+            'textBudgetId', v_budget_id, 'textProviderSnapshot', jsonb_build_object('profileId', 'deepseek-flash',
+                'model', 'deepseek-flash', 'providerId', 'deepseek', 'connectionId', v_provider.id, 'connectionRevision', v_provider.revision),
             'price', sceneturn.text_price('peak'), 'maxAttempts', 1, 'inputTokenUpperBound', v_input_upper))::json,
         '', 'queued', 'deepseek', 'deepseek-flash', 0, 0, 0, v_reserved, 0, '{}', '[]', 0, v_now, v_now
     ) RETURNING * INTO v_job;
@@ -319,13 +287,13 @@ $$;
 
 CREATE OR REPLACE FUNCTION public.sceneturn_text_claim(
     p_job_id uuid, p_worker_id uuid, p_marker_revision uuid, p_marker_due_ms bigint, p_immediate boolean,
-    p_recovery_revision uuid, p_recovery_due_ms bigint, p_lease_seconds integer, p_price_band text, p_admin_email text
+    p_recovery_revision uuid, p_recovery_due_ms bigint, p_lease_seconds integer, p_price_band text
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     v_job sceneturn.text_generations%ROWTYPE;
     v_dispatch sceneturn.deployment_dispatch%ROWTYPE;
-    v_provider sceneturn.text_provider_settings%ROWTYPE;
+    v_provider sceneturn.model_provider_connections%ROWTYPE;
     v_now double precision;
     v_project_revision integer;
 BEGIN
@@ -356,15 +324,15 @@ BEGIN
         RETURN jsonb_build_object('state', 'submission_unknown');
     END IF;
     SELECT revision INTO v_project_revision FROM sceneturn.projects WHERE id = v_job.project_id AND owner_id = v_job.owner_id FOR UPDATE;
-    SELECT * INTO v_provider FROM sceneturn.text_provider_settings WHERE id = 'platform'
-        AND model = 'deepseek-flash' AND provider = 'deepseek' AND api_key_encrypted <> '';
-    IF v_provider.admin_owner_id IS DISTINCT FROM v_job.owner_id OR v_job.project_revision IS DISTINCT FROM v_project_revision
-        OR (to_jsonb(v_provider.updated_at)) IS DISTINCT FROM (v_job.input_json -> 'providerRevision')::jsonb
-        OR NOT EXISTS (SELECT 1 FROM sceneturn.users WHERE id = v_job.owner_id AND lower(email) = lower(btrim(p_admin_email)))
+    SELECT * INTO v_provider FROM sceneturn.model_provider_connections WHERE owner_id = v_job.owner_id
+        AND scope_key = owner_id AND provider_id = 'deepseek' AND api_key_encrypted <> ''
+        AND id = v_job.input_json #>> '{textProviderSnapshot,connectionId}'
+        AND to_jsonb(revision) = (v_job.input_json #> '{textProviderSnapshot,connectionRevision}')::jsonb;
+    IF v_provider.id IS NULL OR v_job.project_revision IS DISTINCT FROM v_project_revision
         OR v_job.model <> 'deepseek-flash' OR v_job.provider <> 'deepseek' THEN
-        PERFORM sceneturn.text_release_budget(v_job.reserved_cost_micros, 0);
+        PERFORM sceneturn.text_release_budget(coalesce(v_job.input_json ->> 'textBudgetId', 'global'), v_job.reserved_cost_micros, 0);
         UPDATE sceneturn.text_generations SET status = 'interrupted', reserved_cost_micros = 0, usage_json = '{"settled":true}',
-            error_code = 'TEXT_INPUT_CHANGED', error_message = '提交前项目或平台模型配置已变化，请重新提交',
+            error_code = 'TEXT_INPUT_CHANGED', error_message = '提交前项目或个人模型配置已变化，请核对后重新生成',
             finished_at = v_now, updated_at = v_now WHERE id = p_job_id::text;
         UPDATE sceneturn.deployment_dispatch SET due_ms = NULL WHERE kind = 'text' AND job_id = p_job_id::text;
         RETURN jsonb_build_object('state', 'interrupted');
@@ -404,7 +372,7 @@ BEGIN
     IF v_job.status = 'queued' THEN
         SELECT jsonb_build_object('jobId', job_id, 'revision', revision, 'dueMs', due_ms)
             INTO v_previous FROM sceneturn.deployment_dispatch WHERE kind = 'text' AND job_id = p_job_id::text AND due_ms IS NOT NULL;
-        PERFORM sceneturn.text_release_budget(v_job.reserved_cost_micros, 0);
+        PERFORM sceneturn.text_release_budget(coalesce(v_job.input_json ->> 'textBudgetId', 'global'), v_job.reserved_cost_micros, 0);
         UPDATE sceneturn.deployment_dispatch SET due_ms = NULL WHERE kind = 'text' AND job_id = p_job_id::text;
         UPDATE sceneturn.text_generations SET reserved_cost_micros = 0, status = 'interrupted', usage_json = '{"settled":true}',
             stop_requested = 1, finished_at = v_now, updated_at = v_now WHERE id = p_job_id::text RETURNING * INTO v_job;
@@ -568,7 +536,7 @@ BEGIN
         v_usage := jsonb_build_object('settled', NOT v_keep_reservation);
     END IF;
     IF NOT v_keep_reservation THEN
-        PERFORM sceneturn.text_release_budget(v_job.reserved_cost_micros, v_actual::integer);
+        PERFORM sceneturn.text_release_budget(coalesce(v_job.input_json ->> 'textBudgetId', 'global'), v_job.reserved_cost_micros, v_actual::integer);
     END IF;
     SELECT jsonb_build_object('jobId', job_id, 'revision', revision, 'dueMs', due_ms) INTO v_previous
         FROM sceneturn.deployment_dispatch WHERE kind = 'text' AND job_id = p_job_id::text AND due_ms IS NOT NULL;
@@ -635,23 +603,24 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION sceneturn.text_price(text), sceneturn.text_release_budget(integer, integer)
+DROP FUNCTION IF EXISTS sceneturn.text_release_budget(integer, integer);
+REVOKE EXECUTE ON FUNCTION sceneturn.text_price(text), sceneturn.text_release_budget(text, integer, integer)
 FROM PUBLIC, anon, authenticated, service_role;
 REVOKE EXECUTE ON FUNCTION sceneturn.text_apply_result(sceneturn.text_generations, sceneturn.projects, jsonb, text, double precision)
 FROM PUBLIC, anon, authenticated, service_role;
 REVOKE EXECUTE ON FUNCTION
-    public.sceneturn_text_settings(uuid, text, text), public.sceneturn_text_prepare(uuid, uuid, text), public.sceneturn_text_replay(uuid, uuid, text, text),
+    public.sceneturn_text_prepare(uuid, uuid, text), public.sceneturn_text_replay(uuid, uuid, text, text),
     public.sceneturn_text_accept(uuid, uuid, uuid, text, text, text, text, text, integer, text, text, double precision, jsonb, integer, integer, uuid, bigint),
     public.sceneturn_text_read(uuid, uuid), public.sceneturn_text_list(uuid, uuid), public.sceneturn_text_usage(uuid, uuid),
-    public.sceneturn_text_claim(uuid, uuid, uuid, bigint, boolean, uuid, bigint, integer, text, text),
+    public.sceneturn_text_claim(uuid, uuid, uuid, bigint, boolean, uuid, bigint, integer, text),
     public.sceneturn_text_stop(uuid, uuid), public.sceneturn_text_finish(uuid, uuid, text, text, text, jsonb, text, jsonb, text, text, text),
     public.sceneturn_text_apply(uuid, uuid, integer, text, text)
 FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION
-    public.sceneturn_text_settings(uuid, text, text), public.sceneturn_text_prepare(uuid, uuid, text), public.sceneturn_text_replay(uuid, uuid, text, text),
+    public.sceneturn_text_prepare(uuid, uuid, text), public.sceneturn_text_replay(uuid, uuid, text, text),
     public.sceneturn_text_accept(uuid, uuid, uuid, text, text, text, text, text, integer, text, text, double precision, jsonb, integer, integer, uuid, bigint),
     public.sceneturn_text_read(uuid, uuid), public.sceneturn_text_list(uuid, uuid), public.sceneturn_text_usage(uuid, uuid),
-    public.sceneturn_text_claim(uuid, uuid, uuid, bigint, boolean, uuid, bigint, integer, text, text),
+    public.sceneturn_text_claim(uuid, uuid, uuid, bigint, boolean, uuid, bigint, integer, text),
     public.sceneturn_text_stop(uuid, uuid), public.sceneturn_text_finish(uuid, uuid, text, text, text, jsonb, text, jsonb, text, text, text),
     public.sceneturn_text_apply(uuid, uuid, integer, text, text)
 TO service_role;

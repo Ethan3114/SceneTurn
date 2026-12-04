@@ -1,9 +1,11 @@
 import { z } from 'zod';
-import { api } from './cloudApi';
+import { api, type ReviewedMediaPrompt } from './cloudApi';
 
 const canvasImageJob = z.object({
   id: z.string(), sceneId: z.string(), sourceNodeId: z.string(), outputNodeId: z.string(),
   modelProfileId: z.string(), model: z.string(), width: z.number(), height: z.number(),
+  reviewedPrompt: z.string().nullish(),
+  referenceAssets: z.array(z.object({ assetId: z.string(), name: z.string(), sha256: z.string() })).optional(),
   status: z.enum(['awaiting_confirmation', 'queued', 'claimed', 'submitting', 'response_saved', 'waiting_connection', 'submission_unknown', 'ready', 'failed', 'cancelled']),
   assetId: z.string().nullable(), errorCode: z.string().nullable(), errorMessage: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(),
 });
@@ -17,7 +19,7 @@ export async function getCanvasImageJobs(projectId: string) {
   return z.object({ jobs: z.array(canvasImageJob) }).parse(await api(path(projectId))).jobs;
 }
 
-export async function createCanvasImageJob(projectId: string, body: {
+export async function createCanvasImageJob(projectId: string, body: Partial<ReviewedMediaPrompt> & {
   operationId: string; expectedRevision: number; sceneId: string; sourceNodeId: string; outputNodeId: string;
   modelProfileId: string; prompt: string; width: number; height: number; referenceAssetIds?: string[];
 }) {

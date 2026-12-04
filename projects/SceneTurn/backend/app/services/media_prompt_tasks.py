@@ -1,0 +1,112 @@
+import json
+
+from app.core.errors import AppError
+from app.services.canvas_video_inputs import requested_media
+from app.services.generation import COMPOSER_REFERENCE
+from app.services.prompt_body_validation import check_source_references
+from app.services.prompt_review import review_input_digest
+
+
+MEDIA_PROMPT_TASKS = {"image_prompt", "video_prompt"}
+_ROLES = {"first_frame": "首帧", "last_frame": "尾帧", "reference_image": "参考图", "reference_video": "参考视频"}
+
+
+def composition_options(payload: dict, accepts_images: bool = False) -> dict:
+    task = payload["task"]
+    if task == "video_prompt":
+        options = payload.get("videoPromptInputs", {"videoInputMode": "text"})
+        media = tuple(requested_media(options))
+        return {"generation_mode": "video", "output_type": "text", "video_media": media,
+                "ignore_unassigned_media": options.get("videoInputMode") == "text",
+                "include_connected_text": bool(options.get("videoInputMode") or media)}
+    if task == "image_prompt":
+        return {"generation_mode": "image", "output_type": "text"}
+    return {"generation_mode": "text", "output_type": "text", "text_image_input": accepts_images or task == "translate"}
+
+
+def video_prompt_mode(payload: dict) -> str:
+    options = payload.get("videoPromptInputs") or {}
+    return "frames" if options.get("firstFrameNodeId") else options.get("videoInputMode") or "text"
+
+
+def freeze_prompt_review(payload: dict, source: dict, composition: dict) -> None:
+    if payload["task"] not in MEDIA_PROMPT_TASKS:
+        return
+    composition["reviewInputDigest"] = review_input_digest(source, composition)
+    if payload["task"] == "image_prompt":
+        composition["imagePromptKind"] = source.get("metadata", {}).get("dramaTask")
+        return
+    by_node = {item["nodeId"]: item for item in composition["inputs"]}
+    assets = []
+    image_number = 0
+    for kind, node_id in requested_media(payload.get("videoPromptInputs") or {}):
+        item = by_node.get(node_id)
+        expected = "video" if kind == "reference_video" else "image"
+        if item is None or item["type"] != expected or not (item.get("assetId") or item.get("storageKey")):
+            raise AppError(422, "VIDEO_MEDIA_INPUT_NOT_READY", "请选择已连接到本镜头并保存到项目中的对应参考素材")
+        if expected == "image":
+            image_number += 1
+        assets.append({"reference": "@视频1" if expected == "video" else f"@图片{image_number}",
+                       "role": _ROLES[kind], "canvasLabel": item["label"], "title": item["title"]})
+    composition["videoPromptAssets"] = assets
+    check_source_references(payload["prompt"], assets)
+
+
+def model_input(payload: dict, source: dict, composition: dict, image_count: int, *, apply_current_material_guidance: bool = True) -> str:
+    if payload["task"] == "translate":
+        return payload["prompt"]
+    if payload["task"] not in MEDIA_PROMPT_TASKS:
+        return composition["prompt"]
+    references = composition.get("videoPromptAssets")
+    if references is None:
+        references = [{"reference": item["label"], "title": item["title"]}
+                      for item in composition["inputs"] if item["type"] == "image"]
+    labels = {item["nodeId"]: item["label"] for item in composition["inputs"]}
+
+    def reference_label(match):
+        node_id = match.group(1)
+        if node_id not in labels:
+            raise AppError(422, "GENERATION_REFERENCE_MISSING", "提示词提到的节点尚未作为本次素材传入，请核对画布连线与素材用途")
+        return f"【{labels[node_id]}】"
+
+    prompt = composition["prompt"]
+    raw = payload["prompt"].strip()
+    if raw and prompt.startswith(raw):
+        prompt = COMPOSER_REFERENCE.sub(reference_label, raw) + prompt[len(raw):]
+    instructions = [prompt]
+    if payload["task"] == "video_prompt":
+        text_sources = [{"label": item["label"], "title": item["title"]}
+                        for item in composition["inputs"] if item["type"] == "text"]
+        if text_sources:
+            instructions.append("下列名称对应已连接的文字节点，可用于区分上游剧本、分镜及静帧制作要求。\n"
+                                + json.dumps(text_sources, ensure_ascii=False))
+    if references:
+        instructions.append("本次按实际投递顺序分配的素材。reference 是成片提示词使用的编号，title 是用户提供的名称。\n"
+                            + json.dumps(references, ensure_ascii=False))
+    if payload["task"] == "video_prompt" and image_count:
+        instructions.append("previewImageNumber 指明本次文字模型收到的第几张图片。只读取带这个字段的预览图，按对应的 reference 编号写入成片提示词。")
+    instructions.append(f"本次文字模型收到 {image_count} 张可查看的图片，未收到视频和音频文件。"
+                        "未提供的画面和声音细节只按用户描述编写。画布标签【文本N】指向创作资料，请把其中相关内容写进正文。")
+    if payload["task"] == "image_prompt":
+        if references and image_count == 0:
+            instructions.append("这些参考图将提供给出图模型。本次写作可用的是参考图编号、名称和已提供的文字要求。"
+                                "提示词中未获文字证实的外观直接写为沿用对应参考图，用户明示的变化逐项写入。")
+        metadata = source.get("metadata", {})
+        width, height = metadata.get("imageWidth"), metadata.get("imageHeight")
+        if type(width) is int and type(height) is int and min(width, height) > 0:
+            instructions.append(f"画布已确定本次出图尺寸为 {width}×{height} 像素（宽×高），输出规格使用这个确切尺寸。")
+        if apply_current_material_guidance and image_count == 0 and metadata.get("dramaTask") == "characterImage":
+            instructions.append("本次肤色以文字为依据：已明确指定的颜色保留在对应部位，未给出肤色时只写可见的皮肤表面、纹理与反光。")
+    if payload["task"] == "video_prompt":
+        duration = source.get("metadata", {}).get("seconds")
+        if str(duration).isdigit() and 1 <= int(duration) <= 30:
+            instructions.append(f"当前画布中本段时长为 {duration} 秒，供安排动作密度。")
+        if apply_current_material_guidance:
+            bindings = [f"{item['reference']}作为{item['role']}。" for item in references if item.get("role") in {"首帧", "尾帧"}]
+            if bindings:
+                instructions.append("成片正文以画布已确定的素材用途开头，完整保留下列绑定句：\n" + "".join(bindings))
+            instructions.append("从本镜原文与已连接资料中确定实际出场的人物、道具、地点和动作，依照本镜的起点和结束状态写完整正文。"
+                                "交稿时逐句核对物件和剧情的来源，示例只供参考描述方法。")
+    return "\n\n".join(instructions)
+
+

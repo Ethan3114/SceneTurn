@@ -13,6 +13,12 @@ RUNTIME_FILES = (
     "LICENSE",
     "backend/alembic.ini",
     "backend/requirements.txt",
+    "backend/app/services/prompts/realistic-skin/SKILL.md",
+    "backend/app/services/prompts/realistic-skin/references/character.md",
+    "backend/app/services/prompts/realistic-skin/references/video.md",
+    "backend/app/services/prompts/sd25-pe/SKILL.md",
+    *(f"backend/app/services/prompts/sd25-pe/references/{folder}{mode}.md"
+      for folder in ("", "examples/") for mode in ("text", "frames", "reference", "edit", "extend")),
     "scripts/render_game.cjs",
     "frontend/LICENSE",
     "frontend/electron/exporter.js",

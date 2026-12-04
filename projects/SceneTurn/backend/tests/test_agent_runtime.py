@@ -64,7 +64,7 @@ def tool(bridge, run, name, arguments, operation=None):
         "expectedRevision": run["projectRevision"], "toolName": name, "arguments": arguments})
 
 
-def test_role_catalog_owner_isolation_and_actual_unconfigured_billing(live_service):
+def test_role_catalog_owner_isolation_and_missing_personal_configuration(live_service):
     with closing(registered_client(live_service)[0]) as client, closing(registered_client(live_service)[0]) as stranger:
         envelope = create_project(client)
         project_id = envelope["project"]["id"]
@@ -74,7 +74,7 @@ def test_role_catalog_owner_isolation_and_actual_unconfigured_billing(live_servi
         assert len(roles) == 9 and {role["id"] for role in roles} >= {"director", "writer", "storyboarder"}
         assert all(role["tools"] and role["description"] for role in roles)
         response, _ = create_run(client, envelope, executor="platform")
-        assert error_code(response, 402) == "TEXT_BILLING_NOT_CONFIGURED"
+        assert error_code(response, 503) == "TEXT_NOT_CONFIGURED"
         assert client.get(f"/projects/{project_id}/agent-runs").json() == {"runs": []}
         assert error_code(stranger.get(f"/projects/{project_id}/agent-runs"), 404) == "PROJECT_NOT_FOUND"
         response, _ = create_run(client, envelope)

@@ -2,9 +2,10 @@ import json
 
 from app.agent_schemas import PlanningDecision, StepDecision
 from app.creative_artifacts import ImagePrompt, OutputSpec, artifact_model
+from app.services.prompts.sd25_pe import video_prompt_instruction
 
 
-PROMPT_VERSION = "sceneturn-role-agent-2026-11-19-material-handoffs"
+PROMPT_VERSION = "sceneturn-role-agent-2026-12-04-material-skin"
 ROLE_TITLES = {
     "director": "创作总监", "writer": "编剧", "character_designer": "角色设计师",
     "scene_designer": "场景设计师", "storyboarder": "分镜师", "media_producer": "影像制作师",
@@ -85,7 +86,8 @@ def _professional_rules(role: str, catalog_version: str = "R1") -> str:
         "totalDurationSeconds必须等于全部cut净时长之和，提交前逐项计算核对，不能重复计入交叠时间。"
         if role == "editor" else ""
     )
-    return role_rules + image_rules + motion_rules + timing_rules + (
+    video_rules = video_prompt_instruction("text") if role == "media_producer" else ""
+    return role_rules + image_rules + motion_rules + timing_rules + video_rules + (
         "sources只填写已读取对象的真实标识；用户目标可用kind=user_requirement、referenceId=null。"
         "方案内新设计的人物、场次、镜头与素材代号用于制作安排，不代表实际项目对象或已生成素材。"
         "未准备素材须明确to_generate/to_record/to_upload并使用assetId=null；已有素材必须引用实际读取的assetId及asset来源。"
@@ -246,12 +248,19 @@ def material_planning_prompt(json_output: bool = False) -> str:
     )
 
 
+def material_video_rules() -> str:
+    return (video_prompt_instruction("frames")
+        + "\n在 videoPrompt 现有字段内分别写最终动作、运镜、连续性、声音和具体避错要求。"
+        "按已经采用的剧本保留原话、说话人和创作节拍。durationSeconds、resolution 单独填写。"
+        "平台会依据真实素材给正文加上首帧和尾帧声明，字段内直接描述画面。")
+
+
 def material_json_agent_prompt(role: str, planning: bool, schema: dict, business: list[dict]) -> str:
     response_schema = "\n响应JSON Schema：" + json.dumps(schema, ensure_ascii=False)
     if planning:
         return material_planning_prompt(json_output=True) + response_schema
     duties = (
-        "根据已采用的分镜写版本2的视频方案，真实视频提交必须等本人确认。只写运动与运镜；"
+        material_video_rules() + "根据已采用的分镜写版本2的视频方案，真实视频提交必须等本人确认。"
         "逐镜读取approvedVideoSegments，使用其中真实首尾图、分镜节点、片段代号与时长。保存方案后通过submit_generation准备视频。"
         if role == "media_producer" else ROLE_DUTIES[role] + ROLE_QUALITY[role]
     )
@@ -262,11 +271,15 @@ def material_json_agent_prompt(role: str, planning: bool, schema: dict, business
         "如需生成一张环境图，写一个场景和一个图片条目，集中表达对拍摄有影响的空间、灯位、机位和光色条件。"
         if role == "scene_designer" else ""
     )
+    character_structure = (
+        "角色定妆图的头肩特写与三个全身视图都写在同一个图片条目的构图中，合成一个文件。"
+        "明确指定单视图、局部、动作或其他版式时遵守指定构图。" if role == "character_designer" else ""
+    )
     tools = [tool["function"] for tool in business if tool["function"]["name"] != "complete_step"]
     return (
-        f"你是素材工作台的{ROLE_TITLES[role]}。{duties}{scene_structure}\n"
+        f"你是素材工作台的{ROLE_TITLES[role]}。{duties}{scene_structure}{character_structure}\n"
         "完全按当前岗位和step.instruction制作。图片总数等于本岗位全部生成项的outputSpec.imageCount之和，必须与用户确认的本岗位数量相等。"
-        "要求一张角色定妆图或一张环境图时，整个成果只保留一个imagePrompts条目，该条目的imageCount为1。禁止额外提供视角、版式或候选图。"
+        "只要求一张图片时，交付一个imagePrompts条目并设置imageCount为1，只绘制当前任务需要的画面。"
         "context.adoptedHandoffArtifacts中的已采用成果由工作台实际读取并保存了回执，直接使用其中的正文、版本、摘要及已确认分镜。"
         "只有必要的上游成果未出现在已有读取回执时才调用read_artifact。"
         "保存时以kind=artifact和对应真实nodeId列出上游来源。用户原话用kind=user_requirement和referenceId:null。"
@@ -302,6 +315,7 @@ def material_structured_artifact_prompt(role: str, schema: dict) -> str:
     requirements = (
         "referenceRequirements和acceptanceChecklist直接属于最外层，先写这两个字段，再写characters。"
         "已指定沿用的角色图记录为既有参考。只给明确要求新制的角色交付characters和完整imagePrompts。"
+        "每人一张定妆图时，每个角色各写一个imagePrompts条目、imageCount为1；同图所有视图写进这一条的构图。"
         if role == "character_designer" else
         "以当前节拍保存版本3的分镜。逐段填写真实时长和连续边界，N段配N+1张边界图。"
         "每个边界按Schema标明复用真实图片或提交一张新图，与上游实际采用的成品保持一致。"
@@ -320,10 +334,11 @@ def native_agent_prompt(role: str, planning: bool, delivery_mode: str = "profess
         return (
             "你是素材视频师。读取context.adoptedHandoff中的已采用分镜及真实开始帧与结束帧标识。"
             "以write_artifact保存版本2的影像方案，每个镜头绑定实际storyboardNodeId、shotKey、firstFrameAssetId及lastFrameAssetId。"
-            "在sources引用上游分镜。videoPrompt逐秒写动作、运镜、连续性、声音要求和时长，时长与分镜一致。"
+            "在sources引用上游分镜，时长与分镜一致。"
             "本岗位交付运动要求和已采用图片的完整引用。每次只调用一个已注册函数并等待真实结果。"
             "成果保存后按真实镜头逐个用submit_generation准备生产任务，平台会在实际生成前询问用户。"
-            "只有全部实际视频已完成，才提交complete_step。"
+            "只有全部实际视频已完成，才提交complete_step。\n"
+            + material_video_rules()
         )
     phase = (
         "本次为规划阶段。依据本次消息已提供的项目、来源与上下文，通过唯一注册的submit_plan函数提交一个完整计划。"

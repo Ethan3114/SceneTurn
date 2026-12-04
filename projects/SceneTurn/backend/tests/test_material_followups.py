@@ -1,3 +1,5 @@
+import secrets
+
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -5,16 +7,27 @@ from sqlalchemy.orm import Session
 from app.agent_models import AgentRun
 from app.api.media_candidates import candidates
 from app.core.errors import AppError
+from app.core.security import initialize_secret_store
 from app.material_models import MaterialConversation, MaterialMessage
 from app.material_schemas import MaterialSend, MaterialView
-from app.models import Generation, TextProviderSettings, new_id
+from app.models import Generation, new_id
+from app.provider_schemas import ModelProviderUpdate
 from app.services.material_review import pause_for_clarification
 from app.services.materials import material_followups, send, view
+from app.services.providers import connection, update_provider
 from test_material_reference_assets import reference_image, reference_workspace
 
 
 def request(project, content, intent=None):
     return MaterialSend(operation_id=new_id(), expected_revision=project.revision, content=content, intent=intent)
+
+
+@pytest.fixture
+def personal_reference_workspace(reference_workspace):
+    session, settings, _, owner, _, _ = reference_workspace
+    initialize_secret_store(settings)
+    update_provider(session, owner, "deepseek", ModelProviderUpdate(expected_revision=0, api_key=secrets.token_urlsafe(24)), settings)
+    return reference_workspace
 
 
 def test_followup_keeps_unknown_video_when_legacy_continue_displaced_its_run(reference_workspace):
@@ -72,8 +85,8 @@ def test_followup_keeps_unknown_video_when_legacy_continue_displaced_its_run(ref
     session.rollback()
 
 
-def test_continue_language_resumes_safe_existing_run_and_preserves_earlier_note(reference_workspace):
-    session, settings, project, user, _, create_run = reference_workspace
+def test_continue_language_resumes_safe_existing_run_and_preserves_earlier_note(personal_reference_workspace):
+    session, settings, project, user, _, create_run = personal_reference_workspace
     original, step, conversation = create_run()
     original.status, step.status = "stopped", "stopped"
     original.limits_json = {**original.limits_json, "materialConversationId": conversation.id}
@@ -86,25 +99,25 @@ def test_continue_language_resumes_safe_existing_run_and_preserves_earlier_note(
     assert sent.active_run_id == original.id
     assert view(session, sent)["messages"][-1]["reply"].startswith("已恢复当前任务")
     assert (original.status, step.status) == ("queued", "queued")
+    assert original.limits_json["textProviderSnapshot"]["connectionId"] == connection(session, user.id, "deepseek").id
     assert material_followups(session, original)[0]["content"] == note.content
     assert session.scalar(select(func.count(AgentRun.id))) == 1
 
 
-def test_explicit_next_round_carries_the_previous_goal_and_followups(reference_workspace):
-    session, settings, project, user, add_image, create_run = reference_workspace
+def test_explicit_next_round_carries_the_previous_goal_and_followups(personal_reference_workspace):
+    session, settings, project, user, add_image, create_run = personal_reference_workspace
     image = add_image()
     original, step, conversation = create_run(selected=[image])
     original.status, step.status = "completed", "completed"
-    session.add(TextProviderSettings(id="platform", admin_owner_id=user.id, api_key_encrypted="disabled-test-worker"))
     session.commit()
-    authorized = settings.model_copy(update={"text_admin_email": user.email})
     note = request(project, "补充一下，画面仍保持冷色灯光。")
-    send(session, project.id, original.scene_id, conversation.id, user, note, authorized)
+    send(session, project.id, original.scene_id, conversation.id, user, note, settings)
     follow = request(project, "在保持同一场景下再制作一个尾镜头。", "start")
-    sent = send(session, project.id, original.scene_id, conversation.id, user, follow, authorized)
+    sent = send(session, project.id, original.scene_id, conversation.id, user, follow, settings)
 
     assert sent.active_run_id != original.id
     current = session.get(AgentRun, sent.active_run_id)
+    assert current.limits_json["textProviderSnapshot"]["connectionId"] == connection(session, user.id, "deepseek").id
     context = current.limits_json["materialContext"]
     assert [item["content"] for item in context["history"]] == [original.goal, note.content]
     assert [item["assetId"] for item in context["referenceAssets"]] == [image.id]

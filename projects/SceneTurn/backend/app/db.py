@@ -1,10 +1,13 @@
-from collections.abc import Iterator
+import asyncio
+import sqlite3
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import JSON, column, create_engine, event, func, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings, sqlite_database_path
@@ -31,6 +34,17 @@ else:
 
 
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+
+
+async def poll_worker_database(operation: Callable, *args):
+    try:
+        return await asyncio.to_thread(operation, *args)
+    except OperationalError as error:
+        code = getattr(error.orig, "sqlite_errorcode", 0)
+        if isinstance(error.orig, sqlite3.OperationalError) and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            # 本轮事务已随会话关闭回滚。下一次轮询从数据库重新领取。
+            return None
+        raise
 
 
 def lock_write(session: Session) -> None:

@@ -24,6 +24,8 @@ import { CanvasImageTaskCard, canvasImageStatus } from '@/app/_features/creation
 import { canvasImageSize } from '@/app/_features/creation-canvas/canvas-image-settings';
 import { canvasVideoRatio, canvasVideoReferenceImageIds, canvasVideoModeSupported, type CanvasVideoSourceMode } from '@/app/_features/creation-canvas/canvas-video-settings';
 import { GenerationTaskCard, VideoGenerationReview, taskLabels } from '@/app/_features/creation-canvas/GenerationTaskCard';
+import { isMediaPromptTask, mediaPromptLabel, MediaPromptReview } from '@/app/_features/creation-canvas/MediaPromptReview';
+import type { ReviewedMediaPrompt, VideoPromptInputs } from '@/app/_utils/cloudApi';
 import { TextGenerationTaskCard, textGenerationStatus } from '@/app/_features/creation-canvas/TextGenerationTaskCard';
 import { findDramaTask, nodeDramaTask } from '@/app/_features/creation-canvas/drama-tasks';
 import { buildShotFrameGraph } from '@/app/_features/creation-canvas/plot-shots';
@@ -52,7 +54,7 @@ import { useThemeStore } from '@/app/_features/creation-canvas/upstream/use-them
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata, type ConnectionHandle, type Position } from '@/app/_features/creation-canvas/upstream/canvas';
 import { useProjectSessionStore } from '@/app/_features/project-session/store';
 import { useTaskPolling } from '@/app/_hooks/useTaskPolling';
-import { ApiError, acceptProjectEnvelope, adoptGeneration, applyTextGeneration, assetContentUrl, confirmGeneration, createCloudScene, createTextGeneration, getCloudCanvas, getCloudProject, getGenerations, getTextGeneration, getTextGenerations, getTextSettings, getWanSettings, joinGeneration, operationId, quoteGeneration, resumeGeneration, saveCloudCanvas, splitCloudImage, stopTextGeneration, uploadCloudAsset, type CanvasSnapshot, type GenerationView, type ImageSplitParams, type ProjectEnvelope, type TextGenerationView, type TextSettings } from '@/app/_utils/cloudApi';
+import { ApiError, acceptProjectEnvelope, adoptGeneration, applyTextGeneration, assetContentUrl, confirmGeneration, createCloudScene, createTextGeneration, getCloudCanvas, getCloudProject, getGenerations, getTextGeneration, getTextGenerations, getWanSettings, joinGeneration, operationId, quoteGeneration, resumeGeneration, saveCloudCanvas, splitCloudImage, stopTextGeneration, uploadCloudAsset, type CanvasSnapshot, type GenerationView, type ImageSplitParams, type ProjectEnvelope, type TextGenerationView } from '@/app/_utils/cloudApi';
 import { WorkspaceShell, useWorkspaceUser, errorText } from './WorkspaceShell';
 import AgentCanvasNode from './AgentCanvasNode';
 import { getProviderCatalog, type ModelProfile, type ProviderCatalog } from '@/app/_utils/providerApi';
@@ -232,7 +234,7 @@ function canResumeVideo(task: GenerationView) {
 }
 
 const activeVideoStatuses = new Set(['queued', 'submitting', 'processing', 'downloading']);
-const activeTextStatuses = new Set(['queued', 'submitting', 'running']);
+const activeTextStatuses = new Set(['queued', 'starting', 'submitting', 'running']);
 const activeImageStatuses = new Set(['queued', 'claimed', 'submitting', 'response_saved']);
 type GenerationKind = 'video' | 'text' | 'image';
 
@@ -270,7 +272,6 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   const [textTasks, setTextTasks] = useState<TextGenerationView[]>([]);
   const [imageTasks, setImageTasks] = useState<CanvasImageJob[]>([]);
   const taskRefresh = useRef<Record<GenerationKind, () => Promise<void>> | null>(null);
-  const [textSettings, setTextSettings] = useState<TextSettings | null>(null);
   const syncedTextRevisions = useRef(new Set<string>());
   const syncedImages = useRef(new Set<string>());
   const [model, setModel] = useState('');
@@ -313,6 +314,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   const [expandedBatches, setExpandedBatches] = useState<Set<string>>(new Set());
   const [preview, setPreview] = useState<CanvasNodeData | null>(null);
   const [reviewTaskId, setReviewTaskId] = useState<string | null>(null);
+  const [promptReviewId, setPromptReviewId] = useState<string | null>(null);
   const [splitNode, setSplitNode] = useState<CanvasNodeData | null>(null);
   const [directoryEdit, setDirectoryEdit] = useState<{ node: CanvasNodeData; action: string } | null>(null);
   const [mediaDurations, setMediaDurations] = useState<Record<string, { src: string; seconds: number; width: number; height: number }>>({});
@@ -527,7 +529,6 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     getCloudProject(projectId).then((value) => { if (active) { acceptEnvelope(value); setSceneId((current) => current || value.project.graphData.nodes.find((node) => node.type === 'scene')?.id || ''); } }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
     getWanSettings().then((value) => { if (active) setModel(value.model); }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
     getProviderCatalog(projectId).then((value) => { if (active) setProviderCatalog(value); }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
-    getTextSettings().then((value) => { if (active) setTextSettings(value); }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
     return () => { active = false; };
   }, [user, projectId, acceptEnvelope]);
   useEffect(() => {
@@ -773,7 +774,44 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       if (added) setSceneId(added.id);
     });
   }
-  async function requestQuote(sourceNodeId: string) {
+  async function draftMediaPrompt(source: CanvasNodeData, kind: 'image' | 'video', settings: Partial<CanvasNodeMetadata>, videoPromptInputs?: VideoPromptInputs) {
+    const task = kind === 'video' ? 'video_prompt' : 'image_prompt';
+    const pending = textTasks.find((job) => job.sceneId === sceneId && job.sourceNodeId === source.id && job.task === task && activeTextStatuses.has(job.status));
+    if (pending) { setPromptReviewId(pending.id); return; }
+    const writer = getSelectedModel(source, 'text');
+    if (!writer?.available) throw new Error(`请在模型设置中连接用于撰写提示词的文字模型。${writer?.unavailableReason ?? ''}`);
+    const title = kind === 'video' ? '视频提示词 · sd25-pe' : `${nodeDramaTask(source).label}提示词`;
+    const unused = canvasRef.current.nodes.find((node) => node.type === CanvasNodeType.Text && node.metadata?.promptDraftFor === source.id
+      && node.metadata.pendingResult && !textTasks.some((job) => job.outputNodeId === node.id));
+    if (unused) {
+      const { textGenerations } = await getTextGenerations(projectId);
+      const saved = textGenerations.find((job) => job.outputNodeId === unused.id);
+      if (saved) {
+        setTextTasks(textGenerations);
+        setPromptReviewId(saved.id);
+        return;
+      }
+    }
+    const output = unused ?? placeResult(source, canvasRef.current.nodes, CanvasNodeType.Text);
+    if (!unused) {
+      output.title = title;
+      output.metadata = { ...output.metadata, pendingResult: true, promptDraftFor: source.id };
+    }
+    changeCanvas((value) => ({
+      ...value,
+      nodes: [...value.nodes.map((node) => node.id === source.id ? { ...node, metadata: { ...node.metadata, ...settings } } : node), ...(unused ? [] : [output])],
+      connections: value.connections.some(edge => edge.fromNodeId === source.id && edge.toNodeId === output.id) ? value.connections
+        : [...value.connections, { id: operationId(), fromNodeId: source.id, toNodeId: output.id }],
+    }));
+    const expectedRevision = await saveCanvas();
+    const { textGeneration } = await createTextGeneration(projectId, { sceneId, sourceNodeId: source.id, outputNodeId: output.id,
+      task, prompt: rawPrompt(source), expectedRevision, operationId: output.id, modelProfileId: writer.id, videoPromptInputs });
+    setTextTasks((current) => [textGeneration, ...current.filter((job) => job.id !== textGeneration.id)]);
+    setReviewTaskId(null);
+    setPromptReviewId(textGeneration.id);
+    focusNode(source.id);
+  }
+  async function requestQuote(sourceNodeId: string, reviewed?: ReviewedMediaPrompt) {
     await perform(async () => {
       const source = canvasRef.current.nodes.find((node) => node.id === sourceNodeId);
       if (!source || ![CanvasNodeType.Text, CanvasNodeType.Video, CanvasNodeType.Config].includes(source.type as CanvasNodeType)) throw new Error('请选择文字、视频或生成节点。');
@@ -790,46 +828,53 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       if ((limits?.resolutions && !limits.resolutions.includes(resolution)) || duration < (limits?.minDuration ?? 0) || duration > (limits?.maxDuration ?? Infinity)) {
         throw new Error('请为所选模型调整清晰度和时长');
       }
-      const output = nextOutput(source, CanvasNodeType.Video);
-      output.title = '视频结果'; output.metadata = { ...output.metadata, pendingResult: true };
-      prepareOutput(source, output, { seconds: String(duration), vquality: resolution, videoRatio: ratio });
-      await saveCanvas();
-      const scene = envelopeRef.current?.project.graphData.nodes.find((node) => node.id === sceneId);
-      const clipIds = new Set(scene?.data.timeline?.tracks.flatMap((track) => track.clips.map((clip) => clip.id)));
-      const boundClip = tasks.find((task) => task.sceneId === sceneId && task.sourceNodeId === sourceNodeId && clipIds.has(task.clipId));
-      const mediaOptions = mode === 'frames' ? { firstFrameNodeId: metadata?.firstFrameNodeId, lastFrameNodeId: metadata?.lastFrameNodeId }
+      const mediaOptions: VideoPromptInputs = mode === 'frames' ? { firstFrameNodeId: metadata?.firstFrameNodeId, lastFrameNodeId: metadata?.lastFrameNodeId }
         : mode === 'text' ? { videoInputMode: mode } : {
           referenceVideoNodeId: metadata?.referenceVideoNodeId,
           referenceImageNodeIds: limits?.maxReferenceImages ? videoReferenceImageIds(metadata, flattenNodeInputs(buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections))) : undefined,
           videoInputMode: mode,
         };
-      const { generation } = await quoteGeneration(projectId, { sceneId, sourceNodeId, outputNodeId: output.id, clipId: boundClip?.clipId, prompt, duration, resolution, ratio, ...mediaOptions, modelProfileId: selectedModel?.id, operationId: operationId() });
+      const settings = { seconds: String(duration), vquality: resolution, videoRatio: ratio };
+      if (!reviewed) { await draftMediaPrompt(source, 'video', settings, mediaOptions); return; }
+      const output = nextOutput(source, CanvasNodeType.Video);
+      output.title = '视频结果'; output.metadata = { ...output.metadata, pendingResult: true };
+      prepareOutput(source, output, settings);
+      await saveCanvas();
+      const scene = envelopeRef.current?.project.graphData.nodes.find((node) => node.id === sceneId);
+      const clipIds = new Set(scene?.data.timeline?.tracks.flatMap((track) => track.clips.map((clip) => clip.id)));
+      const boundClip = tasks.find((task) => task.sceneId === sceneId && task.sourceNodeId === sourceNodeId && clipIds.has(task.clipId));
+      const { generation } = await quoteGeneration(projectId, { sceneId, sourceNodeId, outputNodeId: output.id, clipId: boundClip?.clipId, prompt, ...reviewed, duration, resolution, ratio, ...mediaOptions, modelProfileId: selectedModel?.id, operationId: operationId() });
       selectNode(sourceNodeId);
       setTasks((current) => [generation, ...current.filter((item) => item.id !== generation.id)]);
       focusNode(sourceNodeId);
+      setPromptReviewId(null);
       setReviewTaskId(generation.id);
-    }, 'video');
+    }, reviewed ? 'video' : 'text');
   }
-  async function generateFromConfig(sourceNodeId: string, translate = false) {
+  async function generateFromConfig(sourceNodeId: string, translate = false, reviewed?: ReviewedMediaPrompt) {
     const source = canvasRef.current.nodes.find((node) => node.id === sourceNodeId);
     if (!source || (source.type !== CanvasNodeType.Config && !(source.type === CanvasNodeType.Text && source.metadata?.generationMode === 'text'))) return;
     const kind = nodeDramaTask(source);
-    if (kind.id === 'clip') { await requestQuote(source.id); return; }
+    if (kind.id === 'clip') { await requestQuote(source.id, reviewed); return; }
     await perform(async () => {
       const selectedModel = getSelectedModel(source, kind.kind);
-      if (kind.kind === 'text' && !(selectedModel?.available ?? textSettings?.configured)) throw new Error(selectedModel?.unavailableReason || '请由管理员配置文字生成服务。');
-      if (kind.kind === 'text' && !textSettings?.canManage && !textSettings?.billingPolicyConfigured) throw new Error('平台销售计费规则尚未配置，文字生成尚未开放。');
+      if (kind.kind === 'text' && !selectedModel?.available) throw new Error(selectedModel?.unavailableReason || '请在模型设置中配置你的文字服务 API。');
       const problem = generationInputProblem(source, displayNodes, canvasRef.current.connections, selectedModel);
       if (problem && !translate) throw new Error(problem);
       const size = kind.kind === 'image' ? canvasImageSize(source.metadata, selectedModel) : undefined;
       if (kind.kind === 'image' && (!selectedModel?.available || !size)) throw new Error(selectedModel?.unavailableReason || '请配置可用的图片模型与尺寸。');
+      if (kind.kind === 'image' && size && !reviewed) {
+        await draftMediaPrompt(source, 'image', { imageWidth: size.imageWidth, imageHeight: size.imageHeight });
+        return;
+      }
       const output = nextOutput(source, kind.kind === 'text' ? CanvasNodeType.Text : kind.kind === 'image' ? CanvasNodeType.Image : CanvasNodeType.Video);
       output.title = `${kind.label}结果`; output.metadata = { ...output.metadata, pendingResult: true };
       prepareOutput(source, output, size ? { imageWidth: size.imageWidth, imageHeight: size.imageHeight } : undefined);
       const expectedRevision = await saveCanvas();
       if (kind.kind === 'image' && selectedModel && size) {
-        const job = await createCanvasImageJob(projectId, { sceneId, sourceNodeId, outputNodeId: output.id, prompt: rawPrompt(source), width: size.imageWidth, height: size.imageHeight, expectedRevision, modelProfileId: selectedModel.id, operationId: operationId() });
+        const job = await createCanvasImageJob(projectId, { sceneId, sourceNodeId, outputNodeId: output.id, prompt: rawPrompt(source), ...reviewed, width: size.imageWidth, height: size.imageHeight, expectedRevision, modelProfileId: selectedModel.id, operationId: operationId() });
         setImageTasks((current) => [job, ...current.filter((task) => task.id !== job.id)]);
+        setPromptReviewId(null);
         setMessage('请在生成节点下方核对图片规格并确认。');
       } else if (kind.kind === 'text') {
         const { textGeneration } = await createTextGeneration(projectId, { sceneId, sourceNodeId, outputNodeId: output.id, task: translate ? 'translate' : kind.id, prompt: rawPrompt(source), expectedRevision, modelProfileId: selectedModel?.id, operationId: operationId() });
@@ -841,7 +886,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
         setMessage('视频拼接任务已保存，由本机顺序处理。');
       }
       focusNode(source.id);
-    }, kind.kind);
+    }, kind.kind === 'image' && !reviewed ? 'text' : kind.kind);
   }
   async function confirmImage(task: CanvasImageJob) {
     await perform(async () => {
@@ -1013,7 +1058,11 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   const reviewTask = sceneTasks.find((task) => task.id === reviewTaskId && !task.material && task.status === 'awaiting_confirmation');
   const sceneImageTasks = imageTasks.filter((task) => task.sceneId === sceneId);
   const sceneTextTasks = textTasks.filter((task) => task.sceneId === sceneId);
-  const generationReceipts = [...sceneTasks.filter(task => !task.material), ...sceneImageTasks, ...sceneTextTasks];
+  const promptReview = sceneTextTasks.find((task) => task.id === promptReviewId && isMediaPromptTask(task));
+  const promptOutput = promptReview && canvas.nodes.find((node) => node.id === promptReview.outputNodeId);
+  const promptContent = promptOutput?.metadata?.content ?? '';
+  const promptEditable = Boolean(promptReview && promptReview.status === 'ready' && promptOutput?.metadata?.textGenerationId === promptReview.id);
+  const generationReceipts = [...sceneTasks.filter(task => !task.material), ...sceneImageTasks, ...sceneTextTasks.filter(task => !isMediaPromptTask(task))];
   const readyOwners = new Map(generationReceipts.filter(receipt => receipt.status === 'ready' && receipt.outputNodeId)
     .map(receipt => [receipt.outputNodeId, receipt.sourceNodeId]));
   const displayNodes = canvas.nodes.filter((node) => node.metadata?.agentWorkspace !== 'project').map((node) => {
@@ -1244,7 +1293,9 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     const nodeImageTasks = sceneImageTasks.filter((task) => task.sourceNodeId === node.id || task.outputNodeId === node.id);
     return <div data-canvas-no-zoom onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
       {cutPanel ? <div className="prod-panel prod-cut-panel"><button onClick={()=>setReferencePickerId(node.id)}>参考</button><textarea aria-label="剪辑说明" placeholder="描述想剪成什么效果" value={node.metadata?.composerContent || ''} onChange={e=>changeMetadata(node.id,{composerContent:e.target.value})}/><button onClick={()=>setProductionEditorId(node.id)}>{node.metadata?.productionTool==='audio-edit'?'编辑音频':'素材混剪'}</button></div> : (node.type === CanvasNodeType.Config || node.type === CanvasNodeType.Text && node.metadata?.generationMode === 'text' && !node.metadata?.scriptRows || node.type === CanvasNodeType.Video && !node.metadata?.pendingResult && !nodeTasks.some((task) => task.outputNodeId === node.id)) && renderConfigPanel(node)}
-      {nodeTextTasks.map((task) => <TextGenerationTaskCard key={task.id} task={task} inline={visibleNodeIds.has(task.outputNodeId)} busy={busy || loadingCanvas} onStop={(value) => { void controlText(value, 'stop'); }} onResume={(value) => { void controlText(value, 'check'); }} onApply={(value) => { void applyText(value); }} onExpandPlot={expandPlot} onFocusOutput={focusNode} />)}
+      {nodeTextTasks.map((task) => <TextGenerationTaskCard key={task.id} task={task} inline={visibleNodeIds.has(task.outputNodeId)} busy={busy || loadingCanvas}
+        review={isMediaPromptTask(task) ? { label: mediaPromptLabel(task), open: () => { setError(''); setPromptReviewId(task.id); } } : undefined}
+        onStop={(value) => { void controlText(value, 'stop'); }} onResume={(value) => { void controlText(value, 'check'); }} onApply={(value) => { void applyText(value); }} onExpandPlot={expandPlot} onFocusOutput={focusNode} />)}
       {nodeImageTasks.map((task) => <CanvasImageTaskCard key={task.id} task={task} name={providerCatalog?.models.find((item) => item.id === task.modelProfileId)?.label || task.model} busy={busy || loadingCanvas} canConfirm={!inputDirty && canvas.nodes.some((item) => item.id === task.sourceNodeId && item.metadata?.outputNodeId === task.outputNodeId) && canvas.nodes.some((item) => item.id === task.outputNodeId)} onConfirm={(value) => { void confirmImage(value); }} onFocus={focusNode} />)}
       {nodeTasks.map((task) => <GenerationTaskCard key={task.id} task={task} revision={envelope?.revision || 0} inputDirty={inputDirty} busy={busy || loadingCanvas} sourceAvailable={canvas.nodes.some((item) => item.id === task.sourceNodeId)} onReview={(id) => { setError(''); setReviewTaskId(id); }} onRequote={regenerate} onAdopt={(value) => { void adopt(value); }} onResume={(value) => { void resume(value); }} onFocusOutput={focusNode} />)}
     </div>;
@@ -1337,8 +1388,10 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     const selectedProfile = getSelectedModel(node, kind);
     const inputProblem = generationInputProblem(node, displayNodes, canvas.connections, selectedProfile);
     const defaultProfile = providerCatalog?.models.find((item) => item.id === providerCatalog.defaults[kind]);
-    const textConnected = Boolean(textSettings && (selectedProfile?.available ?? textSettings.configured) && (textSettings.canManage || textSettings.billingPolicyConfigured));
-    const textServiceLabel = !textSettings ? '正在读取文本模型配置…' : textConnected ? `${selectedProfile?.label ?? textSettings.model} · 可生成` : '文字模型尚未配置或尚未开放。';
+    const textConnected = selectedProfile?.available === true;
+    const textServiceLabel = textConnected
+      ? `${selectedProfile.label} · 可生成`
+      : selectedProfile?.unavailableReason ?? (providerCatalog ? '请在模型设置中配置你的文字服务 API。' : '正在读取文本模型配置…');
     if (kind === 'text') {
       const links = canvas.connections.filter((edge) => edge.toNodeId === node.id);
       return <CanvasTextGenerator node={node} nodes={displayNodes} inputs={inputs}
@@ -1618,7 +1671,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   const linkPreview = connection || connectionCreate?.connection;
   const content = <>
     <div className="fmv-studio-toolbar">{embedded ? <label className="flex items-center gap-2 text-sm">所属场景<select data-testid="material-scene-select" className="rounded border border-white/20 bg-[#24211d] p-2" value={sceneId} disabled={busy || loadingCanvas} onChange={(event) => { void selectScene(event.target.value); }}>{scenes.map((scene) => <option key={scene.id} value={scene.id}>{sceneTitle(scene.id)}</option>)}</select></label> : <nav className="fmv-studio-links" aria-label="项目创作入口"><Link href={`/zh-CN/editor?id=${encodeURIComponent(projectId)}`}>故事总画布</Link><span>剧情素材画布</span><Link href={`/zh-CN/nodes?id=${encodeURIComponent(projectId)}`}>场景时间线</Link><Link href="/zh-CN/assets">素材库</Link></nav>}<div className="flex items-center gap-3"><span role="status" data-testid="save-status" className="fmv-save-state">{loadingCanvas ? '正在读取画布' : dirty ? inputDirty ? '有未保存的内容或连线' : '视口有未保存的调整' : `已保存 · 版本 ${envelope?.revision ?? '…'}`}</span><button data-testid="canvas-save" className="fmv-save-button flex items-center gap-2" disabled={busy || loadingCanvas || !sceneId} onClick={() => { void perform(async () => { await saveCanvas(); }); }}><Save size={15} />保存画布</button></div></div>
-    {error && !reviewTask && <p role="alert" className="fmv-error fmv-studio-error">{error}</p>}{message && <p role="status" className="fmv-stage-note">{message}</p>}
+    {error && !reviewTask && !promptReview && <p role="alert" className="fmv-error fmv-studio-error">{error}</p>}{message && <p role="status" className="fmv-stage-note">{message}</p>}
     <div className="fmv-studio-body">
       {!embedded && <aside className="fmv-scenes"><h2>剧情场景</h2>{scenes.map((scene) => <button key={scene.id} data-active={scene.id === sceneId} data-testid="scene-item" disabled={busy} onClick={() => { void selectScene(scene.id); }}><Film size={14} />{sceneTitle(scene.id)}</button>)}{scenes.length === 0 && <p>创建剧情场景后开始组织素材。</p>}<form onSubmit={(event) => { void createScene(event); }}><label>新场景名称<input data-testid="scene-title" value={newSceneTitle} onChange={(event) => setNewSceneTitle(event.target.value)} required maxLength={120} /></label><button data-testid="scene-create" disabled={busy || !envelope}>创建场景</button></form></aside>}
       <section className="fmv-canvas-column" aria-label="剧情素材画布"><CanvasProviders>
@@ -1785,6 +1838,24 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
         </div>
       </CanvasProviders></section>
     </div>
+    {promptReview && <MediaPromptReview task={promptReview} value={promptContent} editable={promptEditable} busy={busy || loadingCanvas}
+      error={promptOutput ? error : '提示词结果节点已移除，请在来源节点重新撰写。'}
+      onChange={(value) => changeMetadata(promptReview.outputNodeId, { content: value })}
+      onClose={() => { void perform(async () => {
+        if (promptEditable && dirtyRef.current) await saveCanvas();
+        setPromptReviewId(null);
+      }); }}
+      onConfirm={() => {
+        if (!promptEditable || !promptContent.trim()) return;
+        const source = canvasRef.current.nodes.find((item) => item.id === promptReview.sourceNodeId);
+        if (!source || (promptReview.task === 'image_prompt' && (source.type !== CanvasNodeType.Config || nodeDramaTask(source).kind !== 'image'))) {
+          setError('来源节点或生成类型已变化，请在当前生成节点重新撰写提示词。'); return;
+        }
+        const reviewed = { reviewedPromptTaskId: promptReview.id, reviewedPrompt: promptContent };
+        if (promptReview.task === 'video_prompt') void requestQuote(source.id, reviewed);
+        else void generateFromConfig(source.id, false, reviewed);
+      }}
+    />}
     {reviewTask && <VideoGenerationReview
       task={reviewTask}
       revision={envelope?.revision || 0}
