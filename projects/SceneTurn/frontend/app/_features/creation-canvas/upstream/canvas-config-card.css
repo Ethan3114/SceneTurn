@@ -467,6 +467,30 @@
   background: #e4e9ff;
 }
 
+.canvas-config-rewrite {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  place-items: center;
+  margin-left: auto;
+  border-radius: 50%;
+  color: #b9b1ff;
+}
+
+.canvas-config-rewrite:hover:enabled {
+  background: #393348;
+  color: #ded7ff;
+}
+
+.canvas-config-rewrite:disabled {
+  color: var(--config-muted);
+}
+
+.canvas-config-rewrite + .canvas-config-action {
+  margin-left: 0;
+}
+
 .canvas-config-card .canvas-config-action:disabled {
   background: #393939;
   color: #919191;

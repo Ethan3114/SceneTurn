@@ -68,6 +68,7 @@ export type CanvasNodeMetadata = {
     imageGenerationId?: string;
     result?: Record<string, unknown>;
     composerContent?: string;
+    imagePromptReferences?: string[];
     prompt?: string;
     status?: CanvasNodeStatus;
     errorDetails?: string;

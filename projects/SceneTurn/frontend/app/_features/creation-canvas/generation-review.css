@@ -109,5 +109,7 @@
 }
 
 .fmv-video-review-actions .fmv-video-review-primary { border-color: #fff; background: #fff; color: #161616; }
+.fmv-video-review-actions[data-image-rewrite] { flex-wrap: wrap; justify-content: flex-end; }
+.fmv-video-review-actions[data-image-rewrite] > :first-child { margin-right: auto; }
 .fmv-video-review-actions button:focus-visible { outline: 2px solid #f7f7f7; outline-offset: 3px; }
 .fmv-video-review-actions button:disabled { opacity: .5; }

@@ -1,6 +1,6 @@
 import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
-import { ArrowUp, ChevronDown, Film, ImagePlus, Link2, MousePointer2, Plus, SquarePen, Upload, Volume2, VolumeX } from 'lucide-react';
+import { ArrowUp, ChevronDown, Film, ImagePlus, Link2, MousePointer2, Plus, Sparkle, SquarePen, Upload, Volume2, VolumeX } from 'lucide-react';
 
 import { canvasImageSize, imageRatioFor } from '../canvas-image-settings';
 import { CanvasFilmControls, PromptPresets } from '../CanvasFilmControls';
@@ -8,7 +8,7 @@ import { CanvasImageSpecs } from '../CanvasImageSpecs';
 import { canvasVideoModeOptions, canvasVideoModeSupported, canvasVideoRatio, canvasVideoRatios, canvasVideoReferenceImageIds, videoSourceLabels, type CanvasVideoSourceMode } from '../canvas-video-settings';
 import { nodeDramaTask } from '../drama-tasks';
 import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata } from './canvas';
-import type { NodeGenerationInput } from './canvas-node-generation';
+import { imagePromptInputs, type NodeGenerationInput } from './canvas-node-generation';
 import { CanvasConfigComposer } from './canvas-config-composer';
 import { CanvasNodeReferenceBar } from './canvas-node-reference-bar';
 import { CanvasVideoSettings } from './canvas-node-prompt-panel';
@@ -32,9 +32,11 @@ type Props = {
   busy: boolean;
   canGenerate: boolean;
   inputProblem: string;
+  rewriteInputProblem: string;
   joinDuration?: { count: number; seconds: number | null; estimated: boolean };
   onConfigChange: (id: string, patch: Partial<CanvasNodeMetadata>) => void;
   onGenerate: (id: string) => void;
+  onRewriteImagePrompt: () => void;
   onDisconnectReference: (fromNodeId: string, toNodeId: string) => void;
   onStartReferenceSelection: (id: string) => void;
 };
@@ -117,7 +119,7 @@ function VideoReferenceImages({ images, selectedIds, maxImages, inputProblem, on
   </section>;
 }
 
-function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, nodes, connections, connectedNodes, inputs, model, models, selectedProfile, defaultProfile, textServiceLabel, textConnected, busy, canGenerate, inputProblem, joinDuration, onConfigChange, onGenerate, onDisconnectReference, onStartReferenceSelection }: Props) {
+function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, nodes, connections, connectedNodes, inputs, model, models, selectedProfile, defaultProfile, textServiceLabel, textConnected, busy, canGenerate, inputProblem, rewriteInputProblem, joinDuration, onConfigChange, onGenerate, onRewriteImagePrompt, onDisconnectReference, onStartReferenceSelection }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [openMenu, setOpenMenu] = useState<Menu | null>(null);
   const task = nodeDramaTask(node);
@@ -129,7 +131,8 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
   const imageRatio = imageRatioFor(node.metadata);
   const imageSize = canvasImageSize(node.metadata, selectedProfile);
   const videoMode = node.metadata?.videoSourceMode ?? 'text';
-  const linkedMedia = [...new Map(inputs.flatMap((input) => input.type === 'group' ? input.children : [input]).map((item) => [item.nodeId, item])).values()];
+  const selectedInputs = isImage ? imagePromptInputs(node, inputs) : inputs;
+  const linkedMedia = [...new Map(selectedInputs.flatMap((input) => input.type === 'group' ? input.children : [input]).map((item) => [item.nodeId, item])).values()];
   const linkedImages = linkedMedia.filter((input) => input.type === 'image' && input.image?.storageKey);
   const linkedVideos = linkedMedia.filter((input) => input.type === 'video' && input.video?.storageKey);
   const videoOptions = canvasVideoModeOptions(selectedProfile, linkedImages.length, linkedVideos.length);
@@ -227,7 +230,7 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
   const textCount = Array.from(visiblePrompt).length + linkedMedia.reduce((total, item) => total + (item.type === 'text' ? Array.from(item.text ?? '').length : 0), 0);
   const actionId = task.kind === 'text' ? 'text-generation-start' : task.id === 'join' ? 'generation-join' : task.kind === 'image' ? 'image-generation-prepare' : 'generation-quote';
   const actionLabel = task.kind === 'text' ? `生成${task.label}` : task.id === 'join' ? '拼接成片'
-    : task.kind === 'image' ? '使用文字模型撰写图片提示词' : '使用文字模型撰写视频提示词 · sd25-pe';
+    : task.kind === 'image' ? '生成图片' : '使用文字模型撰写视频提示词 · sd25-pe';
   return (
     <div ref={panelRef} className="canvas-config-card" data-testid="generation-config" data-kind={task.id === 'join' ? 'join' : task.kind} data-with-references={positionedReferences || undefined} data-canvas-no-zoom onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()} onKeyDown={(event) => {
     if (event.key === 'Escape' && openMenu) {
@@ -256,7 +259,7 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
             {(isImage || maxReferenceImages > 0) && linkedImages.filter(({ nodeId }) => isImage || selectedReferenceImageIds.includes(nodeId)).map(({ nodeId, title, image }) => (
               <span className="canvas-config-reference-thumbnail" title={title} key={nodeId}>{image?.dataUrl ? <img src={image.dataUrl} alt={title} loading="lazy" draggable={false} /> : <ImagePlus size={16} aria-hidden="true" />}</span>
             ))}
-            {(!(isImage || isVideo) || linkedMedia.length > 0 || usesMixedVideo || videoMode === 'frames') && <GeneratorMenu slot label="添加参考素材" testId="generation-references-trigger" open={openMenu === 'references'} onToggle={() => toggleMenu('references')} width="wide" trigger={<Plus size={16} aria-hidden="true" />}>
+            {(!(isImage || isVideo) || inputs.length > 0 || usesMixedVideo || videoMode === 'frames') && <GeneratorMenu slot label="添加参考素材" testId="generation-references-trigger" open={openMenu === 'references'} onToggle={() => toggleMenu('references')} width="wide" trigger={<Plus size={16} aria-hidden="true" />}>
               <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connections={connections} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={startReferenceSelection} />
               {maxReferenceImages > 0 && <VideoReferenceImages images={linkedImages} selectedIds={selectedReferenceImageIds} maxImages={maxReferenceImages} inputProblem={inputProblem} onChange={(videoReferenceImageNodeIds) => onConfigChange(node.id, { videoReferenceImageNodeIds })} onConnect={startReferenceSelection} />}
             </GeneratorMenu>}
@@ -285,6 +288,8 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
             {isVideo ? <CanvasVideoSettings node={node} model={model} onConfigChange={onConfigChange} resolutions={capabilities?.resolutions} durationRange={durationRange} ratios={canvasVideoRatios(node.metadata, selectedProfile)} ratio={videoRatio} inline /> : <CanvasImageSpecs metadata={node.metadata} profile={selectedProfile} update={(patch) => onConfigChange(node.id, patch)} />}
           </GeneratorMenu>}
           {isVideo && capabilities?.audio && <button type="button" title="生成声音" aria-label="生成声音" aria-pressed={node.metadata?.generateAudio !== 'false'} onClick={() => onConfigChange(node.id, { generateAudio: node.metadata?.generateAudio === 'false' ? 'true' : 'false' })}>{node.metadata?.generateAudio === 'false' ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>}
+          {isImage && <button type="button" aria-label="改写提示词" title={rewriteInputProblem || '改写提示词'} className="canvas-config-rewrite" data-testid="image-prompt-rewrite"
+            disabled={busy || Boolean(rewriteInputProblem)} onClick={onRewriteImagePrompt}><Sparkle size={20} fill="currentColor" strokeWidth={1.25} aria-hidden="true" /></button>}
           <button type="button" aria-label={actionLabel} title={inputProblem || actionLabel} className="canvas-config-action" data-testid={actionId} disabled={busy || !canGenerate || (task.kind === 'text' && !textConnected) || (isImage && (!selectedProfile?.available || !imageSize))} onClick={() => onGenerate(node.id)}><ArrowUp size={18} aria-hidden="true" /></button>
         </footer>
       </div>

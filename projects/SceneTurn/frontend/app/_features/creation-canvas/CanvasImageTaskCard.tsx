@@ -36,7 +36,9 @@ export function CanvasImageTaskCard({ task, name, busy, canConfirm, onConfirm, o
         </li>)}
       </ol>
     </section> : <p>本次输入为纯文字</p>)}
-    {task.reviewedPrompt && <details open={task.status === 'awaiting_confirmation'}><summary>已确认的图片提示词</summary><pre>{task.reviewedPrompt}</pre></details>}
+    {(task.reviewedPrompt || task.directPrompt) && <details open={task.status === 'awaiting_confirmation'}>
+      <summary>{task.reviewedPrompt ? '已确认的图片提示词' : '本次图片提示词'}</summary><pre>{task.reviewedPrompt ?? task.directPrompt}</pre>
+    </details>}
     {task.status === 'awaiting_confirmation' && <>
       <p>{canConfirm ? '确认后会使用所选模型生成这张图片。' : '画布内容已有修改，请重新核对生成内容。'}</p>
       <button className="fmv-node-primary" data-testid="canvas-image-confirm" disabled={busy || !canConfirm} onClick={() => onConfirm(task)}>确认生成图片</button>

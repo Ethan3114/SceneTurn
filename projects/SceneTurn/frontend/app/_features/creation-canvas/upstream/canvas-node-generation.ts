@@ -38,6 +38,14 @@ type NodeGenerationGroupInput = {
 
 export type NodeGenerationInput = NodeGenerationResourceInput | NodeGenerationGroupInput;
 
+export function imagePromptInputs(node: CanvasNodeData, inputs: NodeGenerationInput[]) {
+    const mentions = Array.from((node.metadata?.composerContent ?? '').matchAll(/@\[node:([^\]]+)\]/g), (match) => match[1]);
+    const ids = mentions.length ? [...new Set(mentions)] : node.metadata?.imagePromptReferences;
+    if (!ids) return inputs;
+    const byId = new Map(inputs.map((input) => [input.nodeId, input]));
+    return ids.map((id) => byId.get(id)).filter((input): input is NodeGenerationInput => input !== undefined);
+}
+
 export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string): NodeGenerationContext {
     const inputs = buildNodeGenerationInputs(nodeId, nodes, connections);
     const sourceNode = nodes.find((node) => node.id === nodeId);
@@ -46,7 +54,7 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
         return buildComposerGenerationContext(inputs, prompt);
     }
 
-    const resourceInputs = flattenGenerationInputs(inputs);
+    const resourceInputs = flattenGenerationInputs(sourceNode?.metadata?.imagePromptReferences ? imagePromptInputs(sourceNode, inputs) : inputs);
     let textIndex = 0;
     const upstreamText = resourceInputs.flatMap((input) => (input.text ? [textBlock(generationLabel("text", textIndex++), input.text)] : [])).join("\n\n");
     const referenceImages = resourceInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));

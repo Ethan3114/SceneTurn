@@ -21,7 +21,7 @@ def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, s
         asset_id = uploaded.json()["asset"]["id"]
         envelope = owner.get(f"/projects/{project}").json()
         prompt = "按@[node:look]绘制@[node:brief]。"
-        nodes = [node("source", "config", "分镜图", generationMode="image", composerContent=prompt,
+        nodes = [node("source", "config", "分镜图", generationMode="image", dramaTask="shotImage", composerContent=prompt,
             modelProfileId="codex-image", imageWidth=1536, imageHeight=1024, outputNodeId="result"),
             node("result", "image", "分镜图结果", pendingResult=True),
             node("look", "image", "构图参考", storageKey=asset_id, content=f"/api/v1/assets/{asset_id}/content"),
@@ -31,6 +31,11 @@ def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, s
         path = f"/projects/{project}/canvas-image-jobs"
         body = {"operationId": str(uuid.uuid4()), "expectedRevision": envelope["revision"], "sceneId": scene_id(envelope),
             "sourceNodeId": "source", "outputNodeId": "result", "modelProfileId": "codex-image", "prompt": prompt, "width": 1536, "height": 1024}
+        rejected = owner.post(path, json=body)
+        assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "PROMPT_REVIEW_REQUIRED"
+        body["imagePromptSource"] = "direct"
+        rejected = owner.post(path, json={**body, "reviewedPrompt": "另一段文字"})
+        assert rejected.status_code == 422 and rejected.json()["error"]["code"] == "CANVAS_IMAGE_PROMPT_SOURCE_CONFLICT"
         rejected = owner.post(path, json={**body, "referenceAssetIds": []})
         assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "CANVAS_IMAGE_REFERENCES_CHANGED"
         rejected = owner.post(path, json={**body, "modelProfileId": "sensetime-fast", "width": 1520})
@@ -44,6 +49,8 @@ def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, s
         assert job["status"] == "awaiting_confirmation" and job["assetId"] is None
         assert job["width"] == 1536 and job["height"] == 1024 and job["modelProfileId"] == "codex-image"
         assert "prompt" not in job and "price" not in job
+        assert job["directPrompt"] == "按【参考图1】绘制【文本1】。\n\n【文本1】\n清晨的图书馆，长桌朝向拱窗。"
+        assert "reviewedPrompt" not in job
         assert owner.post(path, json=body).json() == created.json()
         assert other.get(path).status_code == 404
         assert owner.post("/connections/images/claim", json={}, headers=headers).json() == {"result": None}

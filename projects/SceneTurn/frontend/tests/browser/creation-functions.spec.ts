@@ -74,7 +74,14 @@ test('独立卡片编辑分镜，图片规格保存后可恢复，旧文字设�
   await expect(size).toHaveAttribute('title', '2304 × 4096');
   await config.getByTestId('generation-specifications-trigger').click();
   await config.getByTestId('generation-prompt').fill('清晨树林，柔和薄雾。');
-  await expect(config.getByTestId('image-generation-prepare')).toBeDisabled();
+  await expect(config.getByRole('button', { name: '生成图片', exact: true })).toBeDisabled();
+  const rewrite = config.getByRole('button', { name: '改写提示词', exact: true });
+  await expect(rewrite).toBeEnabled();
+  await rewrite.click();
+  await expect(page.locator('.fmv-studio-error')).toContainText(/文字模型/);
+  const images = await page.request.get(`/api/v1/projects/${projectId}/canvas-image-jobs`);
+  expect(images.ok()).toBe(true);
+  expect((await images.json()).jobs).toHaveLength(0);
   await expect(config.getByTestId('canvas-node-body').getByTestId('generation-prompt')).toHaveCount(0);
   await page.getByTestId('canvas-save').click(); await expect(page.getByTestId('save-status')).toContainText('已保存');
   await page.reload();

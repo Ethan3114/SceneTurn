@@ -35,6 +35,7 @@ def _job_view(job):
     request = job.request_json
     return {"id": job.id, "sceneId": job.scene_id, "sourceNodeId": job.node_id,
         **({"referenceAssets": request["referenceAssets"]} if "referenceAssets" in request else {}),
+        **({"directPrompt": request["prompt"]} if request["canvas"].get("imagePromptSource") == "direct" else {}),
         **({"reviewedPrompt": request["prompt"]} if request["canvas"].get("reviewedPromptTaskId") else {}),
         "outputNodeId": request["canvas"]["outputNodeId"], "modelProfileId": request["modelProfile"]["profileId"], "model": request["modelProfile"]["model"],
         "status": job.status, "width": request["width"], "height": request["height"], "assetId": job.asset_id, "errorCode": job.error_code,
@@ -125,8 +126,12 @@ def create_job(session, owner_id, project_id, body, settings):
     _parameters(body["modelProfileId"], body["width"], body["height"])
     source, composition, identifiers, output = _composition(session, project, body["sceneId"], body["sourceNodeId"], body["outputNodeId"], body["prompt"],
         body["modelProfileId"], body["width"], body["height"])
-    apply_reviewed_prompt(session, project, body["sceneId"], source, composition, body, "image_prompt",
-        require_draft=source.get("metadata", {}).get("dramaTask") in CANVAS_IMAGE_TASKS)
+    if body.get("imagePromptSource") == "direct":
+        if body.get("reviewedPromptTaskId") is not None or body.get("reviewedPrompt") is not None:
+            raise AppError(422, "CANVAS_IMAGE_PROMPT_SOURCE_CONFLICT", "直接生图只能使用当前画布输入")
+    else:
+        apply_reviewed_prompt(session, project, body["sceneId"], source, composition, body, "image_prompt",
+            require_draft=source.get("metadata", {}).get("dramaTask") in CANVAS_IMAGE_TASKS)
     if body["referenceAssetIds"] is not None and identifiers != body["referenceAssetIds"]:
         raise AppError(409, "CANVAS_IMAGE_REFERENCES_CHANGED", "画布参考图片与已保存的连线或提示词不一致")
     references = validate_reference_assets(session, project, identifiers, settings)
@@ -138,6 +143,7 @@ def create_job(session, owner_id, project_id, body, settings):
         request_json={"prompt": composition["prompt"], "width": body["width"], "height": body["height"], "modelProfile": selection,
             "referenceAssets": references, "codexConnectionId": connection_id,
             "canvas": {"outputNodeId": body["outputNodeId"], "rawPrompt": body["prompt"],
+                **({"imagePromptSource": "direct"} if body.get("imagePromptSource") == "direct" else {}),
                 **({"reviewedPromptTaskId": body["reviewedPromptTaskId"]} if body.get("reviewedPromptTaskId") else {})}})
     session.add(job)
     session.flush()

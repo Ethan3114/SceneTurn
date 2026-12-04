@@ -263,13 +263,27 @@ def _flatten_inputs(inputs: list[dict]) -> list[dict]:
     return list(resources.values())
 
 
+def image_prompt_applied_context(inputs: list[dict], metadata: dict) -> dict:
+    return {"texts": {item["nodeId"]: digest({"text": item["text"]}) for item in inputs if item["type"] == "text"},
+            "filmGuidance": dict(metadata.get("filmGuidance") or {})}
+
+
+def _image_prompt_applied_context(metadata: dict) -> dict:
+    applied = metadata.get("imagePromptAppliedContext", {})
+    if not isinstance(applied, dict) or any(not isinstance(applied.get(key, {}), dict) for key in ("texts", "filmGuidance")):
+        raise AppError(422, "CANVAS_IMAGE_CONTEXT_INVALID", "已采用的图片提示词上下文格式无效")
+    return applied
+
+
 def _compose_prompt(source: dict, inputs: list[dict], raw_prompt: str, *, accept_images: bool = False, video_media: tuple = (),
-        ignore_unassigned_media: bool = False, include_connected_text: bool = False) -> tuple[str, list[dict]]:
+        ignore_unassigned_media: bool = False, include_connected_text: bool = False,
+        image_generation: bool = False, applied_texts: dict | None = None) -> tuple[str, list[dict]]:
     metadata = _node_metadata(source)
     composer = metadata.get("composerContent")
     explicit = (source.get("type") == "config" or metadata.get("generationMode") == "text") and isinstance(composer, str) and bool(composer.strip()) and COMPOSER_REFERENCE.search(raw_prompt) is not None
     selected: dict[str, dict] = {}
     text_blocks: list[str] = []
+    text_number = 0
     media_labels: dict[str, list[str]] = {}
     reference_image_number = 0
     for kind, identifier in video_media:
@@ -281,6 +295,7 @@ def _compose_prompt(source: dict, inputs: list[dict], raw_prompt: str, *, accept
         media_labels.setdefault(identifier, []).append(label)
 
     def select_resource(resource: dict) -> str:
+        nonlocal text_number
         node_id = resource["nodeId"]
         if node_id in media_labels and resource["type"] in {"image", "video"}:
             if node_id not in selected:
@@ -296,11 +311,19 @@ def _compose_prompt(source: dict, inputs: list[dict], raw_prompt: str, *, accept
             message = "当前图片生成支持文字和图片参考，请移除其他媒体输入" if accept_images else "请选择本次提示词引用的素材，并设置素材用途"
             raise AppError(422, "GENERATION_MEDIA_INPUT_UNSUPPORTED", message)
         if node_id not in selected:
-            item = {**resource, "label": f"文本{len(text_blocks) + 1}"}
+            text_number += 1
+            item = {**resource, "label": f"文本{text_number}"}
             selected[node_id] = item
-            text_blocks.append(f"【{item['label']}】\n{item['text']}")
+            if not applied_texts or applied_texts.get(node_id) != digest({"text": item["text"]}):
+                text_blocks.append(f"【{item['label']}】\n{item['text']}")
         return f"【{selected[node_id]['label']}】"
 
+    if image_generation and not explicit and metadata.get("imagePromptReferences") is not None:
+        references = metadata["imagePromptReferences"]
+        by_id = {item["nodeId"]: item for item in inputs}
+        if not isinstance(references, list) or any(not isinstance(key, str) or key not in by_id for key in references):
+            raise AppError(422, "GENERATION_REFERENCE_MISSING", "采用的图片提示词仍引用已断开的素材，请重新选择参考素材")
+        inputs = [by_id[key] for key in references]
     flattened = _flatten_inputs(inputs)
     if video_media:
         for resource in flattened:
@@ -406,15 +429,18 @@ def _canvas_composition_snapshot(data: dict, source_node_id: str, raw_prompt: st
         inputs, input_connections = connected_inputs(source_node_id)
         config = None
         config_connection = None
+    applied = _image_prompt_applied_context(metadata) if generation_mode == "image" and source_prompt.strip() else {}
     prompt, used_inputs = _compose_prompt(source, inputs, source_prompt, accept_images=generation_mode == "image" or text_image_input,
-        video_media=video_media, ignore_unassigned_media=ignore_unassigned_media, include_connected_text=include_connected_text)
+        video_media=video_media, ignore_unassigned_media=ignore_unassigned_media, include_connected_text=include_connected_text,
+        image_generation=generation_mode == "image", applied_texts=applied.get("texts"))
     if generation_mode in {"image", "video"} and metadata.get("filmGuidance"):
         labels = {"style": "风格", "palette": "配色", "composition": "构图", "rhythm": "节奏", "camera": "相机", "lens": "镜头", "focal": "焦距", "aperture": "光圈"}
         guidance = metadata["filmGuidance"]
         if not isinstance(guidance, dict) or any(key not in labels or not isinstance(value, str) or len(value) > 250 for key, value in guidance.items()):
             raise AppError(422, "FILM_GUIDANCE_INVALID", "当前镜头的影视指导格式无效，请重新选择")
         directions = [f"{label}：{guidance[key].strip()}" for key, label in labels.items()
-            if guidance.get(key, "").strip() not in {"", "Auto"} and (generation_mode == "video" or key != "rhythm")]
+            if guidance.get(key, "").strip() not in {"", "Auto"} and (generation_mode == "video" or key != "rhythm")
+            and applied.get("filmGuidance", {}).get(key) != guidance[key]]
         if directions:
             prompt += "\n\n" + "\n".join(directions)
         if len(prompt) > 20000:

@@ -16,7 +16,7 @@ from app.services.cloudbase_text import CloudBaseTextRepository
 from app.services.model_provider_repository import CloudBaseModelProviderRepository
 from app.services.projects import require_project
 from app.services.providers import connection, update_provider
-from app.services.text_generation import apply_text_job, create_text_job, require_text_job, resume_text_job, stop_text_job, text_view
+from app.services.text_generation import adopt_image_prompt, apply_text_job, create_text_job, require_text_job, resume_text_job, stop_text_job, text_view
 from app.services.text_provider import MODEL, TaskKind, price_catalog
 from app.services.wan import MAX_REFERENCE_IMAGES
 
@@ -69,6 +69,14 @@ class TextCreate(WireModel):
 class TextApply(WireModel):
     expected_revision: int = Field(ge=1, strict=True)
     operation_id: str = Field(min_length=1, max_length=100)
+
+
+class ImagePromptAdopt(TextApply):
+    reviewed_prompt: str = Field(min_length=1, max_length=20000)
+
+
+class ImagePromptAdoptResult(WireModel):
+    revision: int
 
 
 class TextJobView(WireModel):
@@ -227,6 +235,11 @@ def apply(identifier: str, body: TextApply, user: User = Depends(current_user), 
     if gateway_enabled(settings):
         return {"textGeneration": CloudBaseTextRepository(settings).apply(user.id, identifier, body.expected_revision, body.operation_id)}
     return {"textGeneration": text_view(apply_text_job(session, identifier, user.id, body.expected_revision, body.operation_id))}
+
+
+@router.post("/text-generations/{identifier}/adopt-image-prompt", response_model=ImagePromptAdoptResult)
+def adopt_image(identifier: str, body: ImagePromptAdopt, user: User = Depends(current_user), session: Session = Depends(get_db)):
+    return adopt_image_prompt(session, identifier, user.id, body.expected_revision, body.operation_id, body.reviewed_prompt)
 
 
 @router.get("/projects/{project_id}/text-usage", response_model=TextUsageView)

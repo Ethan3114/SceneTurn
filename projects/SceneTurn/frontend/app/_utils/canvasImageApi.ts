@@ -4,7 +4,7 @@ import { api, type ReviewedMediaPrompt } from './cloudApi';
 const canvasImageJob = z.object({
   id: z.string(), sceneId: z.string(), sourceNodeId: z.string(), outputNodeId: z.string(),
   modelProfileId: z.string(), model: z.string(), width: z.number(), height: z.number(),
-  reviewedPrompt: z.string().nullish(),
+  reviewedPrompt: z.string().nullish(), directPrompt: z.string().nullish(),
   referenceAssets: z.array(z.object({ assetId: z.string(), name: z.string(), sha256: z.string() })).optional(),
   status: z.enum(['awaiting_confirmation', 'queued', 'claimed', 'submitting', 'response_saved', 'waiting_connection', 'submission_unknown', 'ready', 'failed', 'cancelled']),
   assetId: z.string().nullable(), errorCode: z.string().nullable(), errorMessage: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(),
@@ -21,7 +21,7 @@ export async function getCanvasImageJobs(projectId: string) {
 
 export async function createCanvasImageJob(projectId: string, body: Partial<ReviewedMediaPrompt> & {
   operationId: string; expectedRevision: number; sceneId: string; sourceNodeId: string; outputNodeId: string;
-  modelProfileId: string; prompt: string; width: number; height: number; referenceAssetIds?: string[];
+  modelProfileId: string; prompt: string; width: number; height: number; referenceAssetIds?: string[]; imagePromptSource?: 'direct';
 }) {
   return jobResponse.parse(await api(path(projectId), { method: 'POST', body: JSON.stringify(body) })).job;
 }

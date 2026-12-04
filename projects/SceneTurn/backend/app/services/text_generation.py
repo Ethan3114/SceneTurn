@@ -21,8 +21,9 @@ from app.services.material_references import IMAGE_MIME_TYPES, validate_referenc
 from app.services.media import resolve_asset_path
 from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, video_prompt_mode
 from app.services.prompt_body_validation import media_prompt_error
-from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest
-from app.services.projects import iso_timestamp, lock_write, record_project_version, require_project
+from app.services.prompt_review import apply_reviewed_prompt
+from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest, image_prompt_applied_context
+from app.services.projects import get_operation, iso_timestamp, lock_write, record_project_version, require_project, require_revision, save_operation
 from app.services.prompts.text import text_prompt_version
 from app.services.text_provider import RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
 from app.services.providers import freeze_selection, frozen_key
@@ -221,6 +222,41 @@ def apply_text_job(session: Session, identifier: str, owner_id: str, expected_re
     session.add(Operation(owner_id=owner_id, project_id=job.project_id, operation_id=operation_id, kind="text.apply", payload_hash=digest(payload), response_json={"textGenerationId": job.id}))
     session.commit()
     return job
+
+
+def adopt_image_prompt(session: Session, identifier: str, owner_id: str, expected_revision: int, operation_id: str, text: str) -> dict:
+    lock_write(session)
+    job = require_text_job(session, identifier, owner_id)
+    if job.task != "image_prompt" or job.status != "ready":
+        raise AppError(409, "PROMPT_REVIEW_NOT_READY", "请采用已经完成的图片提示词")
+    payload = {"jobId": identifier, "expectedRevision": expected_revision, "reviewedPrompt": text}
+    replay = get_operation(session, owner_id, job.project_id, operation_id, "image.prompt.adopt", payload)
+    if replay is not None:
+        return replay
+    project = require_project(session, job.project_id, owner_id)
+    require_revision(project, expected_revision)
+    source, _, composition = _canvas_composition(session, project, job.scene_id, job.source_node_id, job.input_json["sourcePrompt"],
+        job.output_node_id, generation_mode="image", output_type="text")
+    if source["type"] != "config":
+        raise AppError(422, "CANVAS_IMAGE_SOURCE_INVALID", "请选择原图片生成节点采用提示词")
+    apply_reviewed_prompt(session, project, job.scene_id, source, composition,
+        {"reviewedPromptTaskId": identifier, "reviewedPrompt": text}, "image_prompt")
+    canvas = session.scalar(select(Canvas).where(Canvas.owner_id == owner_id, Canvas.project_id == project.id, Canvas.scene_id == job.scene_id))
+    data = copy.deepcopy(canvas.data_json)
+    metadata = next(node["metadata"] for node in data["nodes"] if node["id"] == source["id"])
+    references = list(dict.fromkeys(COMPOSER_REFERENCE.findall(composition["sourcePrompt"])))
+    if references:
+        metadata["imagePromptReferences"] = references
+    metadata["composerContent"] = text
+    metadata["imagePromptAppliedContext"] = image_prompt_applied_context(composition["inputs"], metadata)
+    canvas.data_json = data
+    canvas.updated_at = project.updated_at = time.time()
+    project.revision += 1
+    record_project_version(session, project)
+    result = {"revision": project.revision}
+    save_operation(session, owner_id, project.id, operation_id, "image.prompt.adopt", payload, result)
+    session.commit()
+    return result
 
 
 def stop_text_job(session: Session, identifier: str, owner_id: str) -> TextGeneration:

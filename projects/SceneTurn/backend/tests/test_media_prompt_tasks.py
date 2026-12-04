@@ -9,7 +9,7 @@ from app.api.text_generations import TextCreate
 from app.core.config import sqlite_database_path
 from app.core.errors import AppError
 from app.models import Project
-from app.services.generation import _canvas_composition_snapshot
+from app.services.generation import _canvas_composition_snapshot, image_prompt_applied_context
 from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input
 from app.services.prompts.realistic_skin import skin_reference
 from app.services.prompts.text import VIDEO_PROMPT_VERSION, text_prompt_version
@@ -20,6 +20,44 @@ from app.services.text_provider import task_instructions
 from conftest import PRODUCT_ROOT
 from test_api import create_project, registered_client
 from test_generation_canvas import connection, node
+
+
+def test_adopted_image_prompt_keeps_explicit_reference_order_and_complete_body():
+    original = "按@[node:b]、@[node:a]和@[node:t]拍摄。"
+    source = node("still", "config", "分镜图", generationMode="image", composerContent=original, filmGuidance={"lens": "35mm"})
+    data = {"nodes": [source, node("draft", "text", "改写稿"), node("result", "image", "结果"),
+        node("a", "image", "场地", storageKey="beach"), node("b", "image", "人物", storageKey="actor"),
+        node("other", "image", "其他参考", storageKey="unused"), node("t", "text", "动作", content="面向海面")],
+        "connections": [connection(key, "still") for key in ("a", "other", "b", "t")]}
+
+    def compose(output, output_type):
+        return _canvas_composition_snapshot(data, "still", source["metadata"]["composerContent"], output,
+            ready_videos={}, historical_sources={}, generation_mode="image", output_type=output_type)[2]
+
+    draft = compose("draft", "text")
+    text = "人物面向海面，35mm 平视取景。"
+    source["metadata"].update(composerContent=text, imagePromptReferences=["b", "a", "t"],
+        imagePromptAppliedContext=image_prompt_applied_context(draft["inputs"], source["metadata"]))
+    for output, kind in (("draft", "text"), ("result", "image")):
+        composition = compose(output, kind)
+        assert composition["prompt"] == text
+        assert [item["nodeId"] for item in composition["inputs"]] == ["b", "a", "t"]
+    source["metadata"]["composerContent"] = "修改光线。"
+    edited = compose("result", "image")
+    assert [item["nodeId"] for item in edited["inputs"]] == ["b", "a", "t"]
+    assert edited["prompt"] == "修改光线。"
+    data["nodes"][-1]["metadata"]["content"] = "改为坐姿"
+    source["metadata"]["filmGuidance"]["camera"] = "平移"
+    assert compose("result", "image")["prompt"] == "修改光线。\n\n【文本1】\n改为坐姿\n\n相机：平移"
+    source["metadata"]["composerContent"] = "只采用@[node:other]。"
+    assert [item["nodeId"] for item in compose("result", "image")["inputs"]] == ["other"]
+    source["metadata"]["composerContent"] = text
+    data["connections"] = [edge for edge in data["connections"] if edge["fromNodeId"] != "b"]
+    with pytest.raises(AppError) as error:
+        compose("result", "image")
+    assert error.value.code == "GENERATION_REFERENCE_MISSING"
+    source["metadata"]["imagePromptReferences"] = []
+    assert compose("result", "image")["inputs"] == []
 
 
 def test_video_draft_uses_the_same_order_and_inputs_as_the_quote():
