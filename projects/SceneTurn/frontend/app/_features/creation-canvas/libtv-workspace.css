@@ -233,6 +233,16 @@
 
 .fmv-creation-surface .fmv-attached-node-panel:has(.canvas-config-card) { overflow: visible; }
 .fmv-attached-node-panel .canvas-config-card { pointer-events: auto; }
+
+.fmv-creation-surface .fmv-node-actions {
+  width: max-content;
+  max-width: calc(100% - 24px);
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+.fmv-creation-surface .fmv-node-actions > * { flex: none; white-space: nowrap; }
 .fmv-libtv-script-card button { padding: 6px 11px; color: #e5e5e5; border-radius: 7px; background: #323232; }
 .fmv-libtv-script-card button:hover { background: #444; }
 

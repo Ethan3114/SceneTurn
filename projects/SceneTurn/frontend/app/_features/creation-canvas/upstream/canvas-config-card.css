@@ -9,7 +9,8 @@
   --config-warning: #edc58e;
   display: flex;
   box-sizing: border-box;
-  width: 660px;
+  width: 100%;
+  container-type: inline-size;
   min-height: 174px;
   flex-direction: column;
   border: 1px solid var(--config-border);
@@ -513,5 +514,29 @@
 .canvas-config-card :is(button, select, summary, input):focus-visible {
   outline: 2px solid var(--config-focus);
   outline-offset: 2px;
+}
+
+@container (max-width: 480px) {
+  .canvas-config-footer {
+    position: relative;
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .canvas-config-card[data-kind='image'] .canvas-config-footer { flex-wrap: nowrap; }
+  .canvas-config-footer > .canvas-config-control { min-width: 0; flex-shrink: 1; }
+  .canvas-config-footer .canvas-config-menu-trigger { max-width: 100%; }
+  .canvas-config-menu-trigger > svg { flex: none; }
+  .canvas-config-reference-strip { position: relative; flex-wrap: wrap; }
+  .canvas-config-footer .canvas-config-control:has(.canvas-config-popover[data-width='wide']),
+  .canvas-config-reference-strip .canvas-config-control:has(.canvas-config-popover) { position: static; }
+  .canvas-config-footer .canvas-config-popover[data-width='wide'],
+  .canvas-config-reference-strip .canvas-config-popover[data-slot] {
+    inset-inline: 8px;
+    top: auto;
+    bottom: calc(100% + 4px);
+    width: auto;
+    max-width: none;
+    min-width: 0;
+  }
 }
 
