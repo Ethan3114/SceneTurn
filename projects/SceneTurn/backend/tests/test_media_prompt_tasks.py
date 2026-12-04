@@ -60,6 +60,25 @@ def test_adopted_image_prompt_keeps_explicit_reference_order_and_complete_body()
     assert compose("result", "image")["inputs"] == []
 
 
+def test_adopted_image_group_uses_current_children_and_keeps_their_asset_bindings():
+    source = node("still", "config", "分镜图", generationMode="image", composerContent="人物沿岸行走", imagePromptReferences=["cast"])
+    data = {"nodes": [source, node("result", "image", "结果"), node("cast", "group", "人物参考"),
+        node("a", "image", "角色原图", groupId="cast", storageKey="portrait", content="/api/v1/assets/portrait/content"),
+        node("b", "text", "角色说明", groupId="cast", content="身穿白衬衫"),
+        node("unused", "image", "其他项目图", storageKey="other")],
+        "connections": [connection("unused", "still"), connection("cast", "still")]}
+    _, _, result = _canvas_composition_snapshot(data, "still", "人物沿岸行走", "result",
+        ready_videos={}, historical_sources={}, generation_mode="image", output_type="image")
+    assert [item["nodeId"] for item in result["inputs"]] == ["a", "b"]
+    assert result["inputs"][0]["storageKey"] == "portrait" and result["inputs"][0]["url"] == "/api/v1/assets/portrait/content"
+    source["metadata"]["imagePromptAppliedContext"] = image_prompt_applied_context(result["inputs"], source["metadata"])
+    data["nodes"][3]["metadata"]["content"] = "/api/v1/assets/portrait/content?version=2"
+    _, _, updated = _canvas_composition_snapshot(data, "still", "人物沿岸行走", "result",
+        ready_videos={}, historical_sources={}, generation_mode="image", output_type="image")
+    assert updated["prompt"] == "人物沿岸行走"
+    assert updated["inputs"][0]["url"].endswith("?version=2")
+
+
 def test_video_draft_uses_the_same_order_and_inputs_as_the_quote():
     prompt = "让 @[node:referenceB] 中的主人公复原木匣，动作参考 @[node:move]。"
     source = node("clip", "config", "修复木匣", generationMode="video", composerContent=prompt)
