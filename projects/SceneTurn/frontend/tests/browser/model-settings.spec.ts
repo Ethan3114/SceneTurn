@@ -176,14 +176,16 @@ test('在线个人 Codex 可用，取消和本轮选择不修改项目默认值'
     const prompt = '空旷车站的高窗，冷白晨光斜照进来，写实电影画面。';
     await config.getByTestId('generation-prompt').fill(prompt);
     await expect(config.getByRole('button', { name: '改写提示词', exact: true })).toBeVisible();
+    await expect(config.getByTestId('image-generation-cost')).toHaveText('使用个人 Codex 额度');
     await config.getByTestId('generation-config').screenshot({ path: test.info().outputPath('image-node-actions.png') });
     const prepared = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/canvas-image-jobs'));
     await config.getByRole('button', { name: '生成图片', exact: true }).click();
     const response = await prepared;
     expect(response.status()).toBe(201);
-    expect(response.request().postDataJSON()).toMatchObject({ prompt, imagePromptSource: 'direct' });
+    expect(response.request().postDataJSON()).toMatchObject({ prompt, imagePromptSource: 'direct', accountUsageConfirmed: true });
     const { job } = await response.json();
-    expect(job).toMatchObject({ modelProfileId: 'codex-image', width: 1152, height: 2048, status: 'awaiting_confirmation', assetId: null });
+    expect(job).toMatchObject({ modelProfileId: 'codex-image', width: 1152, height: 2048, status: 'queued', assetId: null });
+    await expect(config.getByRole('button', { name: '生成图片', exact: true })).toBeDisabled();
     const textJobs = await page.request.get(`/api/v1/projects/${id}/text-generations`);
     expect(textJobs.ok()).toBe(true);
     expect((await textJobs.json()).textGenerations).toHaveLength(0);
@@ -191,7 +193,8 @@ test('在线个人 Codex 可用，取消和本轮选择不修改项目默认值'
     const restored = page.locator(`[data-testid="canvas-node"][data-node-id="${nodeId}"]`);
     await restored.getByTestId('canvas-node-header').click();
     await expect(restored.getByTestId('canvas-image-task')).toContainText('个人 Codex · 1152 × 2048');
-    await expect(restored.getByTestId('canvas-image-confirm')).toBeEnabled();
+    await expect(restored.getByTestId('canvas-image-confirm')).toHaveCount(0);
+    await expect(restored.getByRole('button', { name: '生成图片', exact: true })).toBeDisabled();
   } finally {
     await rm(directory, { recursive: true, force: true });
     if (connectionId) {

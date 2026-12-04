@@ -487,6 +487,19 @@
   color: var(--config-muted);
 }
 
+.fmv-image-job-history {
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--canvas-panel);
+  color: var(--canvas-text);
+  font-size: 12px;
+}
+.fmv-image-job-history > summary { cursor: pointer; }
+.fmv-image-job-history[open] { width: 100%; }
+
 .canvas-config-rewrite + .canvas-config-action {
   margin-left: 0;
 }

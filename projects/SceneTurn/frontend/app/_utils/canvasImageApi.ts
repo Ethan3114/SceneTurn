@@ -11,6 +11,7 @@ const canvasImageJob = z.object({
 });
 
 export type CanvasImageJob = z.infer<typeof canvasImageJob>;
+export type CanvasImageAuthorization = { accountUsageConfirmed: true; maxChargeMicros?: number };
 
 const path = (projectId: string) => `/projects/${encodeURIComponent(projectId)}/canvas-image-jobs`;
 const jobResponse = z.object({ job: canvasImageJob });
@@ -22,6 +23,7 @@ export async function getCanvasImageJobs(projectId: string) {
 export async function createCanvasImageJob(projectId: string, body: Partial<ReviewedMediaPrompt> & {
   operationId: string; expectedRevision: number; sceneId: string; sourceNodeId: string; outputNodeId: string;
   modelProfileId: string; prompt: string; width: number; height: number; referenceAssetIds?: string[]; imagePromptSource?: 'direct';
+  accountUsageConfirmed?: true; maxChargeMicros?: number;
 }) {
   return jobResponse.parse(await api(path(projectId), { method: 'POST', body: JSON.stringify(body) })).job;
 }

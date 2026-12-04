@@ -13,7 +13,7 @@ from app.models import TextGeneration, User
 from app.services.cloudbase_database import call_cloudbase_rpc
 from app.services.deployment_queue import DeploymentQueueError, DispatchMarker, epoch_milliseconds
 from app.services.generation import _canvas_composition_snapshot, digest
-from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, video_prompt_mode
+from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, text_output_node, video_prompt_mode
 from app.services.prompts.text import text_prompt_version
 from app.services.text_generation import parse_text_completion, text_instruction, text_quality_issues, text_view
 from app.services.text_provider import MODEL, TextProviderFailure, complete_text, current_price
@@ -39,7 +39,7 @@ def _job_view(row: dict) -> dict:
 
 
 def _compose(context: dict, payload: dict) -> tuple[dict, str, dict]:
-    return _canvas_composition_snapshot(context["canvas"], payload["sourceNodeId"], payload["prompt"], payload["outputNodeId"],
+    return _canvas_composition_snapshot(context["canvas"], payload["sourceNodeId"], payload["prompt"], text_output_node(payload),
         ready_videos=context["videoResources"], historical_sources=context["historicalSources"], **composition_options(payload))
 
 

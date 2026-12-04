@@ -1,4 +1,6 @@
 import type { CanvasSnapshot } from '@/app/_utils/cloudApi';
+import type { CanvasNodeData } from './upstream/canvas';
+import { buildNodeGenerationInputs, imagePromptInputs } from './upstream/canvas-node-generation';
 
 export const sameValue = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 const objectValue = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -54,12 +56,29 @@ export function canMergeCanvasEdits(base: CanvasSnapshot, local: CanvasSnapshot,
 
 export function mergeCanvasSnapshots(base: CanvasSnapshot, local: CanvasSnapshot, remote: CanvasSnapshot): CanvasSnapshot {
   if (base.sceneId !== local.sceneId || local.sceneId !== remote.sceneId) throw new Error('无法合并不同场景的画布。');
-  const nodes = mergeItems(base.nodes, local.nodes, remote.nodes);
+  const baseById = byId(base.nodes), localById = byId(local.nodes), remoteById = byId(remote.nodes);
+  const nodes = mergeItems(base.nodes, local.nodes, remote.nodes).map(node => {
+    const before = baseById[node.id], edited = localById[node.id], incoming = remoteById[node.id];
+    if (!before || !edited || !incoming?.metadata?.imagePromptAppliedContext || incoming.metadata.composerContent === before.metadata?.composerContent) return node;
+    if (sameValue(imageRewriteInputs(base, before), imageRewriteInputs(local, edited))) return node;
+    return { ...node, metadata: { ...node.metadata, composerContent: edited.metadata?.composerContent,
+      imagePromptReferences: edited.metadata?.imagePromptReferences, imagePromptAppliedContext: edited.metadata?.imagePromptAppliedContext } };
+  });
   const nodeIds = new Set(nodes.map((node) => node.id));
   return {
     sceneId: remote.sceneId,
     nodes,
     connections: mergeItems(base.connections, local.connections, remote.connections).filter((edge) => nodeIds.has(edge.fromNodeId) && nodeIds.has(edge.toNodeId)),
     viewport: mergeValue(base.viewport, local.viewport, remote.viewport) as CanvasSnapshot['viewport'],
+  };
+}
+
+function imageRewriteInputs(canvas: CanvasSnapshot, node: CanvasNodeData) {
+  const metadata = node.metadata;
+  return {
+    prompt: metadata?.composerContent ?? metadata?.prompt, guidance: metadata?.filmGuidance, task: metadata?.dramaTask,
+    size: [metadata?.imageWidth, metadata?.imageHeight],
+    links: canvas.connections.filter(edge => edge.toNodeId === node.id).map(edge => edge.fromNodeId),
+    resources: imagePromptInputs(node, buildNodeGenerationInputs(node.id, canvas.nodes, canvas.connections)),
   };
 }

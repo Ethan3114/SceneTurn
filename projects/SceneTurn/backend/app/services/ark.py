@@ -5,7 +5,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.core.errors import AppError
-from app.services.providers import ARK_BASE_URL, SEEDREAM_PIXEL_RANGE, profile
+from app.services.providers import ARK_BASE_URL, SEEDREAM_IMAGE_PRICING, SEEDREAM_PIXEL_RANGE, profile
 from app.services.wan import WanFailure, WanOutput, WanUsage
 
 
@@ -155,8 +155,10 @@ def seedream_image_size(width, height):
 
 
 def seedream_cost_micros(request, reference_count):
-    output_cost = 130_000 if request["width"] * request["height"] <= 2_610_000 else 230_000
-    return max(output_cost, request["modelProfile"]["price"]["microsPerImage"]) + 50_000 * reference_count
+    pricing = SEEDREAM_IMAGE_PRICING
+    pixels = request["width"] * request["height"]
+    output_cost = pricing["standardMicros"] if pixels <= pricing["pixelThreshold"] else pricing["largeMicros"]
+    return max(output_cost, request["modelProfile"]["price"]["microsPerImage"]) + pricing["referenceMicros"] * reference_count
 
 
 def image_request(request, references):

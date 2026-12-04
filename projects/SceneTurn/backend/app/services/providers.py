@@ -21,6 +21,12 @@ LEGACY_DEFAULTS = {"text": "deepseek-flash", "image": "sensetime-fast", "video":
 PROVIDER_IDS = ("deepseek", "aliyun-qwen", "sensetime", "volcengine-ark", "aliyun-wan")
 VIDEO_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive")
 SEEDREAM_PIXEL_RANGE = (921600, 4624220)
+SEEDREAM_IMAGE_PRICING = {
+    "pixelThreshold": 2_610_000,
+    "standardMicros": 130_000,
+    "largeMicros": 230_000,
+    "referenceMicros": 50_000,
+}
 
 
 def _profile(identifier, provider, label, kind, model, **capabilities):
@@ -123,7 +129,10 @@ def model_registry_response(records, *, wan_workspace=None, codex_image=False, d
         configured = record["configured"]
         priced = item["providerId"] in {"deepseek", "sensetime", "aliyun-wan"} or item["id"] in config.get("prices", {})
         reason = "请先配置供应商凭据" if not configured else "请核对并保存当前模型开通权益" if not entitled else "请核对并保存当前模型价表" if not priced else None
-        models.append({**copy.deepcopy(item), "configured": configured, "available": reason is None,
+        public_item = copy.deepcopy(item)
+        if item["id"] == "seedream-5-5":
+            public_item["capabilities"]["imagePricing"] = dict(SEEDREAM_IMAGE_PRICING)
+        models.append({**public_item, "configured": configured, "available": reason is None,
             "unavailableReason": reason, "requiresEntitlement": bool(item["capabilities"].get("requiresEntitlement"))})
     return {"models": models, "connections": connections, "defaults": normalize_model_defaults(defaults), "revision": revision}
 

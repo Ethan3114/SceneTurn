@@ -2,13 +2,16 @@ import hashlib
 import sqlite3
 import uuid
 
+import pytest
+
 from test_api import scene_id
 from test_codex_connections import account_project, pair
 from test_codex_images import capable
 from test_generation_canvas import connection, node, save_canvas
 
 
-def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, sample_input_media):
+@pytest.mark.parametrize("confirm_on_create", [False, True])
+def test_canvas_image_uses_saved_links_and_explicit_approval(live_service, sample_input_media, confirm_on_create):
     with live_service.client() as owner, live_service.client() as other:
         project = account_project(owner)
         account_project(other)
@@ -34,6 +37,8 @@ def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, s
         rejected = owner.post(path, json=body)
         assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "PROMPT_REVIEW_REQUIRED"
         body["imagePromptSource"] = "direct"
+        if confirm_on_create:
+            body["accountUsageConfirmed"] = True
         rejected = owner.post(path, json={**body, "reviewedPrompt": "另一段文字"})
         assert rejected.status_code == 422 and rejected.json()["error"]["code"] == "CANVAS_IMAGE_PROMPT_SOURCE_CONFLICT"
         rejected = owner.post(path, json={**body, "referenceAssetIds": []})
@@ -46,22 +51,28 @@ def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, s
         created = owner.post(path, json=body)
         assert created.status_code == 201, created.text
         job = created.json()["job"]
-        assert job["status"] == "awaiting_confirmation" and job["assetId"] is None
+        assert job["status"] == ("queued" if confirm_on_create else "awaiting_confirmation")
+        assert job["assetId"] is None
         assert job["width"] == 1536 and job["height"] == 1024 and job["modelProfileId"] == "codex-image"
         assert "prompt" not in job and "price" not in job
         assert job["directPrompt"] == "按【参考图1】绘制【文本1】。\n\n【文本1】\n清晨的图书馆，长桌朝向拱窗。"
         assert "reviewedPrompt" not in job
         assert owner.post(path, json=body).json() == created.json()
         assert other.get(path).status_code == 404
-        assert owner.post("/connections/images/claim", json={}, headers=headers).json() == {"result": None}
         confirm = f"{path}/{job['id']}/confirm"
         approval = {"expectedRevision": envelope["revision"], "operationId": str(uuid.uuid4()), "accountUsageConfirmed": True}
         assert owner.post(confirm, json={**approval, "accountUsageConfirmed": False}).status_code == 422
         assert other.post(confirm, json=approval).status_code == 404
-        confirmed = owner.post(confirm, json=approval)
-        assert confirmed.status_code == 200, confirmed.text
-        assert confirmed.json()["job"]["status"] == "queued"
-        assert owner.post(confirm, json=approval).json() == confirmed.json()
+        if confirm_on_create:
+            duplicate = owner.post(path, json={**body, "operationId": str(uuid.uuid4())})
+            assert duplicate.status_code == 409 and duplicate.json()["error"]["code"] == "CANVAS_IMAGE_OUTPUT_IN_USE"
+            assert owner.get(path).json()["jobs"] == [job]
+        else:
+            assert owner.post("/connections/images/claim", json={}, headers=headers).json() == {"result": None}
+            confirmed = owner.post(confirm, json=approval)
+            assert confirmed.status_code == 200, confirmed.text
+            assert confirmed.json()["job"]["status"] == "queued"
+            assert owner.post(confirm, json=approval).json() == confirmed.json()
         manifest = owner.post("/connections/images/claim", json={}, headers=headers)
         assert manifest.status_code == 200, manifest.text
         payload = manifest.json()["result"]
@@ -79,6 +90,25 @@ def test_canvas_image_uses_saved_links_and_requires_confirmation(live_service, s
             {"assetId": asset_id, "name": reference_path.name, "sha256": hashlib.sha256(reference).hexdigest()}]
         with sqlite3.connect(live_service.data_dir / "sceneturn.sqlite3") as database:
             assert database.execute("SELECT run_id, submitted_at FROM image_jobs WHERE id=?", (job["id"],)).fetchone() == (None, None)
+        owner.post(f"/connections/images/{job['id']}/events", json={"eventType": "interrupted"}, headers=headers).raise_for_status()
+
+
+def test_seedream_rejects_price_increase_before_queueing():
+    from app.core.config import get_settings
+    from app.core.errors import AppError
+    from app.services.canvas_images import _check_charge
+    from app.services.providers import PROVIDER_IDS, model_registry_response
+
+    records = {provider: {"config": {}, "configured": False, "revision": 0} for provider in PROVIDER_IDS}
+    catalog = model_registry_response(records)
+    pricing = next(model for model in catalog["models"] if model["id"] == "seedream-5-5")["capabilities"]["imagePricing"]
+    selection = {"providerId": "volcengine-ark", "price": {"microsPerImage": pricing["standardMicros"]}}
+    displayed = pricing["largeMicros"] + pricing["referenceMicros"] * 2
+    settings = get_settings()
+    _check_charge(selection, 2048, 1536, 2, settings, confirmed_limit=displayed)
+    with pytest.raises(AppError) as error:
+        _check_charge(selection, 2048, 1536, 2, settings, confirmed_limit=displayed - 1)
+    assert error.value.code == "IMAGE_PRICE_CHANGED"
 
 
 def test_canvas_image_rejects_confirmation_when_connected_text_changes(live_service):

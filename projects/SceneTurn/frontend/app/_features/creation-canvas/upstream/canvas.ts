@@ -69,6 +69,7 @@ export type CanvasNodeMetadata = {
     result?: Record<string, unknown>;
     composerContent?: string;
     imagePromptReferences?: string[];
+    imagePromptAppliedContext?: { texts?: Record<string, string>; filmGuidance?: CanvasNodeMetadata['filmGuidance'] };
     prompt?: string;
     status?: CanvasNodeStatus;
     errorDetails?: string;

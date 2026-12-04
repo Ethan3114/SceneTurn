@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.core.config import sqlite_database_path
 from app.models import Asset, Canvas, Generation, Operation, Project, ProjectVersion, TextGeneration, TextUsageLedger, User
 from app.services.generation import _canvas_composition_snapshot, _compose_prompt, _historical_result_sources, _node_metadata, _resource_input, digest
-from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, video_prompt_mode
+from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, text_output_node, video_prompt_mode
 from app.services.prompts.text import CHARACTER_SHEET_PROMPT_VERSION, LEGACY_PROFESSIONAL_PROMPT_VERSION, PROMPT_VERSION, VIDEO_PROMPT_VERSION, text_prompt_version
 from app.services.text_generation import _format_result, text_instruction
 from app.services.text_provider import MODEL, RESULTS, Usage, cost_micros, current_price
@@ -307,7 +307,7 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
             verify_text_prompt_contract(job.task, job.input_json, source)
             if job.input_json["promptVersion"] in CANVAS_PROMPT_VERSIONS:
                 _, source_digest, composition = _canvas_composition_snapshot(
-                    frozen_canvas, job.source_node_id, request["prompt"], job.output_node_id,
+                    frozen_canvas, job.source_node_id, request["prompt"], text_output_node(request),
                     ready_videos=historical_ready_videos(session, job),
                     historical_sources=_historical_result_sources(session, project, job.scene_id, frozen_canvas["nodes"]),
                     **composition_options(request),
@@ -329,7 +329,13 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
             written_canvas = next(canvas for canvas in applied.canvases_json if canvas["sceneId"] == job.scene_id)
             target = next(node for node in written_canvas["nodes"] if node["id"] == job.output_node_id)
             metadata = target.get("metadata", {})
-            if target["type"] != "text" or metadata.get("content") != job.output_text or metadata.get("result") != job.result_json or metadata.get("textGenerationId") != job.id:
+            if text_output_node(request) is None:
+                expected_node = {**source, "metadata": {**source.get("metadata", {}), **job.input_json["inlineImageRewrite"],
+                    "composerContent": job.output_text}}
+                expected_nodes = [expected_node if item["id"] == job.source_node_id else item for item in frozen_canvas["nodes"]]
+                if written_canvas != {**frozen_canvas, "nodes": expected_nodes}:
+                    raise ValueError("同框改写后的节点、提示词或原素材连线与冻结画布不一致")
+            elif target["type"] != "text" or metadata.get("content") != job.output_text or metadata.get("result") != job.result_json or metadata.get("textGenerationId") != job.id:
                 raise ValueError("真实文本未写入所绑定的独立文字结果节点")
             usage = Usage.model_validate(job.usage_json)
             if not job.usage_json.get("settled") or job.reserved_cost_micros != 0 or (job.input_tokens, job.output_tokens, job.total_tokens) != (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens):

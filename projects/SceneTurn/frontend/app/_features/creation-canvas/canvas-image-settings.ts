@@ -1,4 +1,5 @@
 import type { ModelProfile } from '@/app/_utils/providerApi';
+import type { CanvasImageAuthorization } from '@/app/_utils/canvasImageApi';
 import type { CanvasNodeMetadata } from './upstream/canvas';
 
 export const imageRatios = [
@@ -41,4 +42,16 @@ export function canvasImageSize(metadata?: CanvasNodeMetadata, profile?: ModelPr
   const options = imageSizeOptions(imageRatioFor(metadata), profile);
   return options.find((size) => size.imageWidth === metadata?.imageWidth && size.imageHeight === metadata?.imageHeight)
     ?? options.find((size) => size.longEdge === 2048) ?? options[0];
+}
+
+export function canvasImageCharge(profile: ModelProfile | undefined, baseMicros: number | null | undefined, pixels: number, referenceCount: number):
+  { label: string; authorization?: CanvasImageAuthorization } {
+  if (!profile?.available) return { label: '' };
+  if (profile.capabilities.localConnection) return { label: '使用个人 Codex 额度', authorization: { accountUsageConfirmed: true } };
+  if (profile.providerId === 'sensetime') return { label: '使用商汤套餐额度', authorization: { accountUsageConfirmed: true } };
+  const rate = profile.capabilities.imagePricing;
+  if (!rate || baseMicros == null) return { label: '请在模型设置中核对图片价格' };
+  const outputMicros = pixels <= rate.pixelThreshold ? rate.standardMicros : rate.largeMicros;
+  const maxChargeMicros = Math.max(baseMicros, outputMicros) + referenceCount * rate.referenceMicros;
+  return { label: `本次 ¥${maxChargeMicros / 1_000_000}`, authorization: { accountUsageConfirmed: true, maxChargeMicros } };
 }

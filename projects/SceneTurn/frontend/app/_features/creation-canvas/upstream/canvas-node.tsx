@@ -182,7 +182,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const titleInputRef = useRef<HTMLInputElement>(null);
     const resizeRef = useRef({
-        isResizing: false,
+        pointerId: null as number | null,
         corner: "bottom-right" as ResizeCorner,
         startX: 0,
         startY: 0,
@@ -254,8 +254,8 @@ export const CanvasNode = React.memo(function CanvasNode({
     }, [isEditingContent]);
 
     const handleResizeMove = useCallback(
-        (event: MouseEvent) => {
-            if (!resizeRef.current.isResizing) return;
+        (event: React.PointerEvent<HTMLDivElement>) => {
+            if (resizeRef.current.pointerId !== event.pointerId) return;
 
             const dx = (event.clientX - resizeRef.current.startX) / scale;
             const dy = (event.clientY - resizeRef.current.startY) / scale;
@@ -294,19 +294,20 @@ export const CanvasNode = React.memo(function CanvasNode({
         [data.id, onResize, scale],
     );
 
-    const handleResizeUp = useCallback(() => {
-        resizeRef.current.isResizing = false;
-        window.removeEventListener("mousemove", handleResizeMove);
-        window.removeEventListener("mouseup", handleResizeUp);
+    const handleResizeEnd = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        if (resizeRef.current.pointerId !== event.pointerId) return;
+        resizeRef.current.pointerId = null;
         onResizeEnd(data.id);
-    }, [data.id, handleResizeMove, onResizeEnd]);
+    }, [data.id, onResizeEnd]);
 
-    const handleResizeMouseDown = (event: React.MouseEvent, corner: ResizeCorner) => {
+    const handleResizeStart = (event: React.PointerEvent<HTMLDivElement>, corner: ResizeCorner) => {
+        if (event.button !== 0 || !event.isPrimary) return;
         event.stopPropagation();
         event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
         onResizeStart(data.id);
         resizeRef.current = {
-            isResizing: true,
+            pointerId: event.pointerId,
             corner,
             startX: event.clientX,
             startY: event.clientY,
@@ -317,16 +318,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             keepRatio: (data.type === CanvasNodeType.Image && !data.metadata?.freeResize) || data.type === CanvasNodeType.Video || Boolean(definition?.keepAspectRatio?.(data)),
             ratio: (data.metadata?.naturalWidth || data.width) / (data.metadata?.naturalHeight || data.height || 1),
         };
-        window.addEventListener("mousemove", handleResizeMove);
-        window.addEventListener("mouseup", handleResizeUp);
     };
-
-    useEffect(() => {
-        return () => {
-            window.removeEventListener("mousemove", handleResizeMove);
-            window.removeEventListener("mouseup", handleResizeUp);
-        };
-    }, [handleResizeMove, handleResizeUp]);
 
     return (
         <div
@@ -511,10 +503,8 @@ export const CanvasNode = React.memo(function CanvasNode({
                     </div>
                 ) : null}
 
-                {!referenceSelectionState ? <ResizeHandle corner="top-left" onMouseDown={handleResizeMouseDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="top-right" onMouseDown={handleResizeMouseDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="bottom-left" onMouseDown={handleResizeMouseDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="bottom-right" onMouseDown={handleResizeMouseDown} /> : null}
+                {!referenceSelectionState && (["top-left", "top-right", "bottom-left", "bottom-right"] as const).map(corner =>
+                    <ResizeHandle key={corner} corner={corner} onStart={handleResizeStart} onMove={handleResizeMove} onEnd={handleResizeEnd} />)}
             </div>
 
             {!referenceSelectionState && !isGroup ? <ConnectionHandleDot nodeId={data.id} side="left" active={isConnectionTarget || isSelected || isConnecting && hovered} onMouseDown={(event) => onConnectStart(event, data.id, "target")} /> : null}
@@ -1093,7 +1083,12 @@ function BatchFrame({ batchCount, batchExpanded, children }: { batchCount: numbe
         </div>
     );
 }
-function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDown: (event: React.MouseEvent, corner: ResizeCorner) => void }) {
+function ResizeHandle({ corner, onStart, onMove, onEnd }: {
+    corner: ResizeCorner;
+    onStart: (event: React.PointerEvent<HTMLDivElement>, corner: ResizeCorner) => void;
+    onMove: React.PointerEventHandler<HTMLDivElement>;
+    onEnd: React.PointerEventHandler<HTMLDivElement>;
+}) {
     const positionClass = {
         "top-left": "-left-[14px] -top-[14px] cursor-nwse-resize",
         "top-right": "-right-[14px] -top-[14px] cursor-nesw-resize",
@@ -1101,7 +1096,8 @@ function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDo
         "bottom-right": "-bottom-[14px] -right-[14px] cursor-nwse-resize",
     }[corner];
 
-    return <div className={`absolute z-50 size-7 ${positionClass}`} data-canvas-node-control onMouseDown={(event) => onMouseDown(event, corner)} />;
+    return <div className={`absolute z-50 size-7 ${positionClass}`} data-canvas-node-control data-resize-corner={corner}
+        onPointerDown={event => onStart(event, corner)} onPointerMove={onMove} onPointerUp={onEnd} onPointerCancel={onEnd} onLostPointerCapture={onEnd} />;
 }
 
 function ConnectionHandleDot({ nodeId, side, active, onMouseDown }: { nodeId: string; side: "left" | "right"; active: boolean; onMouseDown: (event: React.MouseEvent) => void }) {

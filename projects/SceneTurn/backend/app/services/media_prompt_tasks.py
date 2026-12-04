@@ -2,13 +2,27 @@ import json
 
 from app.core.errors import AppError
 from app.services.canvas_video_inputs import requested_media
-from app.services.generation import COMPOSER_REFERENCE
+from app.services.generation import COMPOSER_REFERENCE, image_prompt_applied_context
 from app.services.prompt_body_validation import check_source_references
 from app.services.prompt_review import review_input_digest
 
 
 MEDIA_PROMPT_TASKS = {"image_prompt", "video_prompt"}
 _ROLES = {"first_frame": "首帧", "last_frame": "尾帧", "reference_image": "参考图", "reference_video": "参考视频"}
+
+
+def text_output_node(payload: dict) -> str | None:
+    if payload["task"] == "image_prompt" and payload["sourceNodeId"] == payload["outputNodeId"]:
+        return None
+    return payload["outputNodeId"]
+
+
+def image_rewrite_metadata(source: dict, composition: dict) -> dict:
+    references = list(dict.fromkeys(COMPOSER_REFERENCE.findall(composition["sourcePrompt"])))
+    metadata = {"imagePromptAppliedContext": image_prompt_applied_context(composition["inputs"], source.get("metadata", {}))}
+    if references:
+        metadata["imagePromptReferences"] = references
+    return metadata
 
 
 def composition_options(payload: dict, accepts_images: bool = False) -> dict:
@@ -35,6 +49,10 @@ def freeze_prompt_review(payload: dict, source: dict, composition: dict) -> None
     composition["reviewInputDigest"] = review_input_digest(source, composition)
     if payload["task"] == "image_prompt":
         composition["imagePromptKind"] = source.get("metadata", {}).get("dramaTask")
+        if payload.get("sourceNodeId") and text_output_node(payload) is None:
+            if source["type"] != "config":
+                raise AppError(422, "CANVAS_IMAGE_SOURCE_INVALID", "请在图片生成节点内改写提示词")
+            composition["inlineImageRewrite"] = image_rewrite_metadata(source, composition)
         return
     by_node = {item["nodeId"]: item for item in composition["inputs"]}
     assets = []

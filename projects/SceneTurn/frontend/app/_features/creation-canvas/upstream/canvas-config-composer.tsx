@@ -61,9 +61,10 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs, mentionInpu
     }, [mentionableInputs, mentionLabels, mention]);
 
     useEffect(() => {
-        if (document.activeElement === editorRef.current) return;
         const editor = editorRef.current;
         if (!editor) return;
+        const focused = document.activeElement === editor;
+        if (focused && (composingRef.current || serializeEditor(editor) === value)) return;
         editor.textContent = "";
         tokens.forEach((token) => {
             if (token.type === "text") {
@@ -74,7 +75,8 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs, mentionInpu
             if (input) editor.append(createReferenceChip(input, inputs, theme, setImagePreview));
             else editor.append(document.createTextNode(`@[node:${token.nodeId}]`));
         });
-    }, [inputs, referenceById, theme, tokens]);
+        if (focused) placeCaretAtEnd(editor);
+    }, [inputs, referenceById, theme, tokens, value]);
 
     const syncFromEditor = () => {
         const editor = editorRef.current;
@@ -309,13 +311,17 @@ function serializeEditor(editor: HTMLElement) {
 
 function serializeNodes(nodes: NodeListOf<ChildNode>) {
     let result = "";
-    nodes.forEach((node) => {
+    let previousBlock = false;
+    nodes.forEach((node, index) => {
+        const block = node instanceof HTMLElement && (node.tagName === "DIV" || node.tagName === "P");
+        if (index && (block || previousBlock)) result += "\n";
+        previousBlock = block;
         if (node.nodeType === Node.TEXT_NODE) result += node.textContent || "";
         if (!(node instanceof HTMLElement)) return;
         const nodeId = node.dataset.referenceNodeId;
         if (nodeId) result += `@[node:${nodeId}]`;
         else if (node.tagName === "BR") result += "\n";
-        else result += serializeNodes(node.childNodes);
+        else if (!(block && node.childNodes.length === 1 && node.firstChild instanceof HTMLBRElement)) result += serializeNodes(node.childNodes);
     });
     return result;
 }

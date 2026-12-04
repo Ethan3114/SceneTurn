@@ -17,6 +17,8 @@ router = APIRouter(tags=["canvas-images"])
 
 class CanvasImageCreate(WireModel):
     image_prompt_source: Literal["direct"] | None = None
+    account_usage_confirmed: Literal[True] | None = None
+    max_charge_micros: int | None = Field(default=None, ge=0, strict=True)
     reviewed_prompt_task_id: str | None = Field(default=None, min_length=1, max_length=100)
     reviewed_prompt: str | None = Field(default=None, min_length=1, max_length=20000)
     operation_id: str = Field(min_length=1, max_length=100)
@@ -38,11 +40,13 @@ class CanvasImageConfirm(WireModel):
 
 
 @router.post("/projects/{project_id}/canvas-image-jobs", status_code=201)
-def create(project_id: str, body: CanvasImageCreate, user: User = Depends(current_user), session: Session = Depends(get_db)):
+def create(project_id: str, body: CanvasImageCreate, request: Request, user: User = Depends(current_user), session: Session = Depends(get_db)):
     payload = body.model_dump(by_alias=True)
-    for key in ("imagePromptSource", "reviewedPromptTaskId", "reviewedPrompt"):
+    for key in ("imagePromptSource", "reviewedPromptTaskId", "reviewedPrompt", "accountUsageConfirmed", "maxChargeMicros"):
         if payload[key] is None:
             del payload[key]
+    if body.account_usage_confirmed:
+        require_image_worker(getattr(request.app.state, "image_worker", None))
     return {"job": canvas_images.create_job(session, user.id, project_id, payload, get_settings())}
 
 

@@ -111,9 +111,14 @@ def _selection(session, project, identifier):
     return selection, None
 
 
-def _check_charge(selection, width, height, reference_count, settings):
-    if selection["providerId"] == "volcengine-ark" and seedream_cost_micros({"modelProfile": selection, "width": width, "height": height}, reference_count) > settings.max_generation_cents * 10000:
+def _check_charge(selection, width, height, reference_count, settings, *, confirmed_limit=None):
+    if selection["providerId"] != "volcengine-ark":
+        return
+    cost = seedream_cost_micros({"modelProfile": selection, "width": width, "height": height}, reference_count)
+    if cost > settings.max_generation_cents * 10000:
         raise AppError(422, "IMAGE_COST_LIMIT", "所选图片模型超过当前授权范围")
+    if confirmed_limit is not None and cost > confirmed_limit:
+        raise AppError(409, "IMAGE_PRICE_CHANGED", "图片费用已变化，请核对模型价格后再生成")
 
 
 def create_job(session, owner_id, project_id, body, settings):
@@ -136,7 +141,10 @@ def create_job(session, owner_id, project_id, body, settings):
         raise AppError(409, "CANVAS_IMAGE_REFERENCES_CHANGED", "画布参考图片与已保存的连线或提示词不一致")
     references = validate_reference_assets(session, project, identifiers, settings)
     selection, connection_id = _selection(session, project, body["modelProfileId"])
-    _check_charge(selection, body["width"], body["height"], len(references), settings)
+    approved = body.get("accountUsageConfirmed") is True
+    if approved and selection["providerId"] == "volcengine-ark" and body.get("maxChargeMicros") is None:
+        raise AppError(422, "IMAGE_PRICE_REQUIRED", "请先查看本次图片费用再生成")
+    _check_charge(selection, body["width"], body["height"], len(references), settings, confirmed_limit=body.get("maxChargeMicros"))
     job = ImageJob(owner_id=owner_id, project_id=project_id, scene_id=body["sceneId"], node_id=body["sourceNodeId"],
         artifact_hash=payload_digest(composition), operation_id=f"canvas:{project_id}:{body['operationId']}",
         label=output.get("title", "").strip()[:150] or "图片结果", reference_asset_ids=identifiers,
@@ -145,6 +153,8 @@ def create_job(session, owner_id, project_id, body, settings):
             "canvas": {"outputNodeId": body["outputNodeId"], "rawPrompt": body["prompt"],
                 **({"imagePromptSource": "direct"} if body.get("imagePromptSource") == "direct" else {}),
                 **({"reviewedPromptTaskId": body["reviewedPromptTaskId"]} if body.get("reviewedPromptTaskId") else {})}})
+    if approved:
+        _queue_for_output(session, job, body["outputNodeId"])
     session.add(job)
     session.flush()
     save_operation(session, owner_id, project_id, body["operationId"], "canvas.image.create", body, {"jobId": job.id})
@@ -176,17 +186,21 @@ def confirm_job(session, owner_id, project_id, identifier, body, settings):
     _check_charge(selection, stored["width"], stored["height"], len(identifiers), settings)
     if selection != stored["modelProfile"] or connection_id != stored["codexConnectionId"]:
         raise AppError(409, "MODEL_CONFIGURATION_CHANGED", "所选模型的配置发生变化，请重新创建图片任务")
-    competing = session.scalar(select(ImageJob.id).where(ImageJob.project_id == project_id, ImageJob.owner_id == owner_id,
-        ImageJob.scene_id == job.scene_id, ImageJob.run_id.is_(None), ImageJob.id != job.id,
+    _queue_for_output(session, job, output_id)
+    save_operation(session, owner_id, project_id, body["operationId"], "canvas.image.confirm", payload, {"jobId": job.id})
+    session.commit()
+    return _job_view(job)
+
+
+def _queue_for_output(session, job, output_id):
+    competing = session.scalar(select(ImageJob.id).where(ImageJob.project_id == job.project_id, ImageJob.owner_id == job.owner_id,
+        ImageJob.scene_id == job.scene_id, ImageJob.run_id.is_(None),
         ImageJob.request_json["canvas"]["outputNodeId"].as_string() == output_id,
         ImageJob.status.not_in(("awaiting_confirmation", "failed", "cancelled"))).limit(1))
     if competing:
         raise AppError(409, "CANVAS_IMAGE_OUTPUT_IN_USE", "请使用新的空图片节点保存本次结果")
     job.confirmed_at = job.updated_at = time.time()
     job.status = "queued"
-    save_operation(session, owner_id, project_id, body["operationId"], "canvas.image.confirm", payload, {"jobId": job.id})
-    session.commit()
-    return _job_view(job)
 
 
 def bind_output(session, project, job, asset):

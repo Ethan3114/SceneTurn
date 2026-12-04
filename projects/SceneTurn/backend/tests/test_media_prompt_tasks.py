@@ -9,6 +9,7 @@ from app.api.text_generations import TextCreate
 from app.core.config import sqlite_database_path
 from app.core.errors import AppError
 from app.models import Project
+from app.services.cloudbase_text import _compose
 from app.services.generation import _canvas_composition_snapshot, image_prompt_applied_context
 from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input
 from app.services.prompts.realistic_skin import skin_reference
@@ -20,6 +21,22 @@ from app.services.text_provider import task_instructions
 from conftest import PRODUCT_ROOT
 from test_api import create_project, registered_client
 from test_generation_canvas import connection, node
+
+
+def test_inline_image_rewrite_freezes_reference_order_without_a_text_output():
+    prompt = "以 @[node:character] 为主角，在 @[node:beach] 的海边行走。"
+    source = node("frame", "config", "分镜图", generationMode="image", dramaTask="shotImage", composerContent=prompt)
+    canvas = {"nodes": [source, node("beach", "image", "海岸", storageKey="shore"), node("character", "image", "人物", storageKey="actor")],
+              "connections": [connection("beach", "frame"), connection("character", "frame")]}
+    context = {"canvas": canvas, "videoResources": {}, "historicalSources": {}}
+    request = {"task": "image_prompt", "sourceNodeId": "frame", "outputNodeId": "frame", "prompt": prompt}
+    _, _, composition = _compose(context, request)
+    freeze_prompt_review(request, source, composition)
+    assert "outputNodeId" not in composition
+    assert [item["storageKey"] for item in composition["inputs"]] == ["actor", "shore"]
+    assert composition["inlineImageRewrite"] == {"imagePromptReferences": ["character", "beach"],
+                                                "imagePromptAppliedContext": {"texts": {}, "filmGuidance": {}}}
+    assert composition["imagePromptKind"] == "shotImage"
 
 
 def test_adopted_image_prompt_keeps_explicit_reference_order_and_complete_body():

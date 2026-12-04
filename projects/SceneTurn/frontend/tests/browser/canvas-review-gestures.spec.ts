@@ -174,6 +174,28 @@ test('点空白关闭图片、视频和文字设置，单击卡片正文或标�
   }
 });
 
+test('分镜图调整尺寸后仍在同一个输入框继续编辑', async ({ page }) => {
+  const canvas = await openManualCanvas(page);
+  const image = await addNode(canvas, 'image');
+  const prompt = image.getByTestId('generation-prompt');
+  await prompt.fill('暮色中的海岸线');
+  const body = image.getByTestId('canvas-node-body');
+  const before = await box(body);
+  const corner = await center(image.locator('[data-resize-corner="bottom-right"]'));
+  await mouseDrag(page, corner, { x: corner.x + 28, y: corner.y + 20 });
+  expect((await box(body)).width).toBeGreaterThan(before.width + 20);
+  await expect(prompt).toHaveText('暮色中的海岸线');
+  const draft = '海岸线上的金色海浪\n\n远景中两人沿岸前行。';
+  await prompt.fill(draft);
+  await canvas.getByTestId('canvas-save').click();
+  await expect(canvas.getByTestId('save-status')).toContainText('已保存');
+  const projectId = new URL(page.url()).searchParams.get('id');
+  const response = await page.request.get(`/api/v1/projects/${projectId}`);
+  expect(response.ok()).toBe(true);
+  const { canvases } = await response.json();
+  expect(canvases[0].nodes).toContainEqual(expect.objectContaining({ id: await nodeId(image), metadata: expect.objectContaining({ composerContent: draft }) }));
+});
+
 test('直接拖动画布或卡片时平移画布，按住卡片再拖动时只移动该节点', async ({ page }) => {
   const canvas = await openManualCanvas(page);
   const first = await addNode(canvas, 'image');

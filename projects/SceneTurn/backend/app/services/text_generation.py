@@ -19,10 +19,10 @@ from app.models import Asset, Budget, Canvas, Operation, Project, TextGeneration
 from app.services.canvas_video_inputs import requested_media
 from app.services.material_references import IMAGE_MIME_TYPES, validate_reference_assets
 from app.services.media import resolve_asset_path
-from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, video_prompt_mode
+from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, image_rewrite_metadata, model_input, text_output_node, video_prompt_mode
 from app.services.prompt_body_validation import media_prompt_error
 from app.services.prompt_review import apply_reviewed_prompt
-from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest, image_prompt_applied_context
+from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest
 from app.services.projects import get_operation, iso_timestamp, lock_write, record_project_version, require_project, require_revision, save_operation
 from app.services.prompts.text import text_prompt_version
 from app.services.text_provider import RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
@@ -134,10 +134,18 @@ def create_text_job(session: Session, project_id: str, user: User, payload: dict
         return require_text_job(session, operation.response_json["textGenerationId"], user.id)
     if project.revision != payload["expectedRevision"]:
         raise AppError(409, "PROJECT_REVISION_CONFLICT", "项目已有新编辑，请保存并重新提交文本任务")
+    output_id = text_output_node(payload)
+    if output_id is None and session.scalar(select(TextGeneration.id).where(
+        TextGeneration.project_id == project.id, TextGeneration.scene_id == payload["sceneId"],
+        TextGeneration.owner_id == user.id, TextGeneration.task == "image_prompt",
+        TextGeneration.source_node_id == payload["sourceNodeId"], TextGeneration.output_node_id == payload["sourceNodeId"],
+        TextGeneration.status.in_(("queued", "submitting", "running")),
+    ).limit(1)):
+        raise AppError(409, "IMAGE_PROMPT_REWRITE_ACTIVE", "当前节点正在改写提示词")
     selection = freeze_selection(session, user.id, project, "text", payload.get("modelProfileId"))
     qwen = selection["providerId"] == "aliyun-qwen"
     source, source_digest, composition = _canvas_composition(session, project, payload["sceneId"], payload["sourceNodeId"], payload["prompt"],
-        payload["outputNodeId"], **composition_options(payload, qwen))
+        output_id, **composition_options(payload, qwen))
     freeze_prompt_review(payload, source, composition)
     reference_ids = [item.get("storageKey") or item.get("assetId") for item in composition["inputs"] if item["type"] == "image"]
     previews = _video_preview_images(session, project, payload, composition, selection["capabilities"]["maxReferences"]) if qwen and payload["task"] == "video_prompt" else reference_ids
@@ -180,10 +188,16 @@ def _apply_output(session: Session, job: TextGeneration, project: Project) -> No
     if canvas is None:
         raise AppError(409, "TEXT_OUTPUT_MISSING", "原剧情画布已移除，文本结果继续保存在任务记录中")
     data = copy.deepcopy(canvas.data_json)
-    target = next((node for node in data["nodes"] if node["id"] == job.output_node_id and node.get("type") == "text"), None)
-    if target is None or target["id"] == job.source_node_id:
-        raise AppError(409, "TEXT_OUTPUT_MISSING", "原文字结果节点已移除或类型已变化，文本结果继续保留")
-    target["metadata"] = {**target.get("metadata", {}), "content": job.output_text, "status": "success", "pendingResult": False, "textGenerationId": job.id, "result": job.result_json}
+    target = next((node for node in data["nodes"] if node["id"] == job.output_node_id), None)
+    rewrite = job.input_json.get("inlineImageRewrite")
+    if rewrite is not None:
+        if target is None or target["type"] != "config" or project.revision != job.project_revision:
+            raise AppError(409, "IMAGE_PROMPT_INPUT_CHANGED", "改写期间画布已有新的编辑，请使用当前输入重新改写")
+        target["metadata"] = {**target.get("metadata", {}), **rewrite, "composerContent": job.output_text}
+    else:
+        if target is None or target["type"] != "text" or target["id"] == job.source_node_id:
+            raise AppError(409, "TEXT_OUTPUT_MISSING", "原文字结果节点已移除或类型已变化，文本结果继续保留")
+        target["metadata"] = {**target.get("metadata", {}), "content": job.output_text, "status": "success", "pendingResult": False, "textGenerationId": job.id, "result": job.result_json}
     if job.task == "translate":
         source = next((node for node in data["nodes"] if node["id"] == job.source_node_id), None)
         if source and source.get("metadata", {}).get("composerContent") == job.input_json["sourcePrompt"]:
@@ -244,11 +258,7 @@ def adopt_image_prompt(session: Session, identifier: str, owner_id: str, expecte
     canvas = session.scalar(select(Canvas).where(Canvas.owner_id == owner_id, Canvas.project_id == project.id, Canvas.scene_id == job.scene_id))
     data = copy.deepcopy(canvas.data_json)
     metadata = next(node["metadata"] for node in data["nodes"] if node["id"] == source["id"])
-    references = list(dict.fromkeys(COMPOSER_REFERENCE.findall(composition["sourcePrompt"])))
-    if references:
-        metadata["imagePromptReferences"] = references
-    metadata["composerContent"] = text
-    metadata["imagePromptAppliedContext"] = image_prompt_applied_context(composition["inputs"], metadata)
+    metadata.update(image_rewrite_metadata(source, composition), composerContent=text)
     canvas.data_json = data
     canvas.updated_at = project.updated_at = time.time()
     project.revision += 1
@@ -359,7 +369,7 @@ async def _run_text(settings: Settings, factory: sessionmaker, worker_id: str, i
             session.commit()
             return
         _, source_digest, _ = _canvas_composition(session, project, job.scene_id, job.source_node_id, job.input_json["sourcePrompt"],
-            job.output_node_id, **composition_options(job.input_json["request"], qwen))
+            text_output_node(job.input_json["request"]), **composition_options(job.input_json["request"], qwen))
         if source_digest != job.source_digest:
             _settle(session, job, 0)
             job.status, job.error_code, job.error_message = "interrupted", "TEXT_INPUT_CHANGED", "提交前来源或引用已变化，请重新提交当前输入"
