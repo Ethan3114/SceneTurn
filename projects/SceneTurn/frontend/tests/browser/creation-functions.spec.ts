@@ -74,8 +74,17 @@ test('独立卡片编辑分镜，图片规格保存后可恢复，旧文字设�
   await expect(size).toHaveAttribute('title', '2304 × 4096');
   await config.getByTestId('generation-specifications-trigger').click();
   await config.getByTestId('generation-prompt').fill('清晨树林，柔和薄雾。');
-  await expect(config.getByRole('button', { name: '生成图片', exact: true })).toBeDisabled();
+  const purpose = config.getByRole('combobox', { name: '图片用途' });
+  const generate = config.getByRole('button', { name: '生成图片', exact: true });
   const rewrite = config.getByRole('button', { name: '改写提示词', exact: true });
+  await expect(purpose).toHaveValue('');
+  await expect(generate).toBeDisabled();
+  await expect(rewrite).toBeDisabled();
+  await purpose.press('ArrowDown');
+  await expect(purpose).toHaveValue('characterImage');
+  await purpose.press('End');
+  await expect(purpose).toHaveValue('shotImage');
+  await expect(generate).toBeDisabled();
   await expect(rewrite).toBeEnabled();
   await rewrite.click();
   await expect(page.locator('.fmv-studio-error')).toContainText(/文字模型/);
@@ -87,6 +96,7 @@ test('独立卡片编辑分镜，图片规格保存后可恢复，旧文字设�
   await page.reload();
   const restored = page.locator(`[data-testid="canvas-node"][data-node-id="${id}"]`);
   await restored.getByTestId('canvas-node-title').click();
+  await expect(restored.getByRole('combobox', { name: '图片用途' })).toHaveValue('shotImage');
   await expect(restored.getByTestId('generation-prompt')).toContainText('清晨树林');
   const stored = await (await page.request.get(`/api/v1/projects/${projectId}`)).json();
   expect(stored.canvases[0].nodes.find((node: { id: string }) => node.id === id).metadata).toMatchObject({ dramaTask: 'shotImage', imageWidth: 2304, imageHeight: 4096 });

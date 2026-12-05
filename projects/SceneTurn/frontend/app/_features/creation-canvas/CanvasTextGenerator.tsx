@@ -8,6 +8,7 @@ import type { ModelProfile } from '@/app/_utils/providerApi';
 import { assetContentUrl } from '@/app/_utils/cloudApi';
 import type { CanvasNodeData } from './upstream/canvas';
 import { CanvasConfigComposer } from './upstream/canvas-config-composer';
+import { CanvasPurposeSelect, type CanvasPurposeChoice } from './CanvasPurposeSelect';
 import type { NodeGenerationInput } from './upstream/canvas-node-generation';
 import './canvas-script-table.css';
 
@@ -21,6 +22,7 @@ interface Props {
   model?: ModelProfile;
   status: string;
   disabled: boolean;
+  purpose?: CanvasPurposeChoice;
   inputProblem: string;
   onModel: (id: string) => void;
   onPrompt: (value: string) => void;
@@ -32,11 +34,12 @@ interface Props {
   onGenerate: (translate?: boolean) => void;
 }
 
-export function CanvasTextGenerator({ node, nodes, inputs, connected, images, models, model, status, disabled, inputProblem, onModel, onPrompt, onChooseCanvas, onUpload, onLibrary, onReorder, onRemove, onGenerate }: Props) {
+export function CanvasTextGenerator({ node, nodes, inputs, connected, images, models, model, status, disabled, purpose, inputProblem, onModel, onPrompt, onChooseCanvas, onUpload, onLibrary, onReorder, onRemove, onGenerate }: Props) {
   const [menu, setMenu] = useState<'add' | 'model' | null>(null);
   const [library, setLibrary] = useState<string[] | null>(null);
   const upload = useRef<HTMLInputElement>(null);
   const dragId = useRef<string | null>(null);
+  const missingPurpose = purpose?.value === '';
   return <section className="fmv-text-generator" data-testid="generation-config" data-kind="text" aria-label="文本生成面板" onKeyDown={(event) => { if (event.key === 'Escape') { setMenu(null); event.stopPropagation(); } }}>
     <div className="fmv-text-refs">
       <div className="fmv-text-menu-wrap">
@@ -62,11 +65,12 @@ export function CanvasTextGenerator({ node, nodes, inputs, connected, images, mo
     </div>
     <CanvasConfigComposer embedded nodeId={node.id} nodes={nodes} inputs={inputs} value={node.metadata?.composerContent ?? node.metadata?.prompt ?? ''} connectedNodes={connected} onChange={onPrompt} />
     <div className="fmv-text-generator-footer">
-      <div className="fmv-text-menu-wrap"><button type="button" aria-label="模型" data-testid="generation-model-trigger" aria-expanded={menu === 'model'} onClick={() => setMenu(menu === 'model' ? null : 'model')}><FileText size={14} />{model?.label || '选择模型'}<ChevronDown size={12} /></button>
+      <div className="fmv-text-menu-wrap"><button type="button" aria-label="模型" data-testid="generation-model-trigger" aria-expanded={menu === 'model'} onClick={() => setMenu(menu === 'model' ? null : 'model')}><FileText size={14} /><span>{model?.label || '选择模型'}</span><ChevronDown size={12} /></button>
         {menu === 'model' && <div className="fmv-text-menu" role="listbox" aria-label="文本模型">{models.map((item) => <button type="button" key={item.id} role="option" aria-selected={model?.id === item.id} onClick={() => { onModel(item.id); setMenu(null); }}>{item.label}{item.id === model?.id && <Check size={12} />}</button>)}</div>}
       </div>
-      <button type="button" className="fmv-text-translate" title="翻译提示词" aria-label="翻译提示词" disabled={disabled || !node.metadata?.composerContent?.trim()} onClick={() => onGenerate(true)}><Languages size={17} /></button>
-      <button type="button" className="fmv-text-submit" data-testid="text-generation-start" aria-label="生成文字" title={inputProblem || status} disabled={disabled || Boolean(inputProblem)} onClick={() => onGenerate()}><ArrowUp size={17} /></button>
+      {purpose && <CanvasPurposeSelect purpose={purpose} label="文本用途" onFocus={() => setMenu(null)} />}
+      <button type="button" className="fmv-text-translate" title={missingPurpose ? '请先选择文本用途' : '翻译提示词'} aria-label="翻译提示词" disabled={missingPurpose || disabled || !node.metadata?.composerContent?.trim()} onClick={() => onGenerate(true)}><Languages size={17} /></button>
+      <button type="button" className="fmv-text-submit" data-testid="text-generation-start" aria-label="生成文字" title={missingPurpose ? '请先选择文本用途' : inputProblem || status} disabled={missingPurpose || disabled || Boolean(inputProblem)} onClick={() => onGenerate()}><ArrowUp size={17} /></button>
     </div>
     <span className="sr-only" data-testid="text-service-status" role="status">{status}</span>
     <Modal open={library !== null} title="个人素材库" cancelText="取消" okText="确认选择" okButtonProps={{ disabled: !library?.length }} onCancel={() => setLibrary(null)} onOk={() => {

@@ -70,9 +70,9 @@ def _empty_image_output(data, source_id, output_id):
     return None
 
 
-def _composition(session, project, scene_id, source_node_id, output_node_id, raw_prompt, model_profile_id, width, height):
+def _composition(session, project, scene_id, source_node_id, output_node_id, raw_prompt, model_profile_id, width, height, *, requested_task=None):
     source, _, composition = _canvas_composition(session, project, scene_id, source_node_id, raw_prompt, output_node_id,
-        generation_mode="image", output_type="image")
+        generation_mode="image", output_type="image", requested_task=requested_task)
     canvas = _canvas(session, project, scene_id)
     output = _empty_image_output(canvas.data_json, source_node_id, output_node_id)
     if source["type"] != "config" or output is None:
@@ -130,7 +130,7 @@ def create_job(session, owner_id, project_id, body, settings):
     require_revision(project, body["expectedRevision"])
     _parameters(body["modelProfileId"], body["width"], body["height"])
     source, composition, identifiers, output = _composition(session, project, body["sceneId"], body["sourceNodeId"], body["outputNodeId"], body["prompt"],
-        body["modelProfileId"], body["width"], body["height"])
+        body["modelProfileId"], body["width"], body["height"], requested_task="image")
     if body.get("imagePromptSource") == "direct":
         if body.get("reviewedPromptTaskId") is not None or body.get("reviewedPrompt") is not None:
             raise AppError(422, "CANVAS_IMAGE_PROMPT_SOURCE_CONFLICT", "直接生图只能使用当前画布输入")
@@ -151,6 +151,7 @@ def create_job(session, owner_id, project_id, body, settings):
         request_json={"prompt": composition["prompt"], "width": body["width"], "height": body["height"], "modelProfile": selection,
             "referenceAssets": references, "codexConnectionId": connection_id,
             "canvas": {"outputNodeId": body["outputNodeId"], "rawPrompt": body["prompt"],
+                **({"composerTask": source["metadata"]["dramaTask"]} if source.get("metadata", {}).get("generationMode") == "image" else {}),
                 **({"imagePromptSource": "direct"} if body.get("imagePromptSource") == "direct" else {}),
                 **({"reviewedPromptTaskId": body["reviewedPromptTaskId"]} if body.get("reviewedPromptTaskId") else {})}})
     if approved:
@@ -175,7 +176,10 @@ def confirm_job(session, owner_id, project_id, identifier, body, settings):
     stored = job.request_json
     output_id = stored["canvas"]["outputNodeId"]
     source, composition, identifiers, _ = _composition(session, project, job.scene_id, job.node_id, output_id, stored["canvas"]["rawPrompt"],
-        stored["modelProfile"]["profileId"], stored["width"], stored["height"])
+        stored["modelProfile"]["profileId"], stored["width"], stored["height"],
+        requested_task="image" if "composerTask" in stored["canvas"] else None)
+    if "composerTask" in stored["canvas"] and stored["canvas"]["composerTask"] != source.get("metadata", {}).get("dramaTask"):
+        raise AppError(409, "CANVAS_IMAGE_INPUT_CHANGED", "图片用途已变化，请重新创建图片任务")
     if stored["canvas"].get("reviewedPromptTaskId"):
         apply_reviewed_prompt(session, project, job.scene_id, source, composition,
             {**stored["canvas"], "reviewedPrompt": stored["prompt"]}, "image_prompt")

@@ -1,0 +1,27 @@
+.canvas-purpose-select {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.canvas-purpose-select select {
+  appearance: none;
+  padding-inline-end: 26px;
+  background-color: transparent;
+  color-scheme: dark;
+  cursor: pointer;
+}
+
+.fmv-text-generator-footer .canvas-purpose-select select {
+  min-height: 28px;
+  padding-block: 4px;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+}
+.fmv-text-generator-footer .canvas-purpose-select select:hover { background-color: #353535; }
+.canvas-purpose-select select:focus-visible { outline: 2px solid var(--config-focus, #a9baff); outline-offset: 2px; }
+.canvas-purpose-select select:disabled { cursor: default; opacity: .5; }
+.canvas-purpose-select option { color: #f7f7f7; background-color: #262626; }
+.canvas-purpose-select > svg { position: absolute; inset-inline-end: 9px; align-self: center; color: var(--config-muted, #919191); pointer-events: none; }

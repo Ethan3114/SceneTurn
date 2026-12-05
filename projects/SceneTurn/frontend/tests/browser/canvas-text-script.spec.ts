@@ -43,12 +43,18 @@ test('文字快捷操作保存正文、参考图及视频音乐连线', async ({
   const target = page.locator(`[data-node-id="${fourthId}"]`).first();
   await expect(target.getByTestId('text-reference')).toHaveCount(1);
   await expect(target.getByTestId('generation-prompt')).toContainText('光影');
+  const purpose = target.getByRole('combobox', { name: '文本用途' });
+  await expect(purpose).toHaveValue('');
+  await expect(target.getByRole('button', { name: '翻译提示词' })).toBeDisabled();
+  await expect(target.getByTestId('text-generation-start')).toBeDisabled();
+  await purpose.selectOption('shot');
   await target.getByRole('button', { name: '模型', exact: true }).click();
   await target.getByRole('option', { name: 'DeepSeek Flash' }).click();
   await expect(target.getByTestId('text-generation-start')).toBeDisabled();
   await target.getByRole('button', { name: '模型', exact: true }).click();
   await target.getByRole('option', { name: /Qwen/ }).click();
   const canvas = await save();
+  expect(canvas.nodes.find(node => node.id === fourthId)?.metadata).toMatchObject({ dramaTask: 'shot', composerTask: 'shot' });
   for (const [source, type] of [[secondId, 'config'], [thirdId, 'audio']]) {
     const destination = canvas.connections.find((edge) => edge.fromNodeId === source);
     expect(canvas.nodes.find((item) => item.id === destination?.toNodeId)?.type).toBe(type);

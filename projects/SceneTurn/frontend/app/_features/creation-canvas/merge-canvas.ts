@@ -76,7 +76,7 @@ export function mergeCanvasSnapshots(base: CanvasSnapshot, local: CanvasSnapshot
 function imageRewriteInputs(canvas: CanvasSnapshot, node: CanvasNodeData) {
   const metadata = node.metadata;
   return {
-    prompt: metadata?.composerContent ?? metadata?.prompt, guidance: metadata?.filmGuidance, task: metadata?.dramaTask,
+    prompt: metadata?.composerContent ?? metadata?.prompt, guidance: metadata?.filmGuidance, task: metadata?.dramaTask, purpose: metadata?.composerTask,
     size: [metadata?.imageWidth, metadata?.imageHeight],
     links: canvas.connections.filter(edge => edge.toNodeId === node.id).map(edge => edge.fromNodeId),
     resources: imagePromptInputs(node, buildNodeGenerationInputs(node.id, canvas.nodes, canvas.connections)),

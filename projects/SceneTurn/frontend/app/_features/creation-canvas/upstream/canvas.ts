@@ -53,7 +53,7 @@ export type CanvasNodeMetadata = {
     characterDesign?: { name: string; face: string; body: string; outfit: string; notes: string; reference: string; authorized: boolean };
     scriptVersion?: "current" | "legacy";
     filmGuidance?: Partial<Record<'style' | 'palette' | 'composition' | 'rhythm' | 'camera' | 'lens' | 'focal' | 'aperture', string>>;
-    scriptRows?: { id: string; duration: number | null; title: string; visual: string; action: string; dialogue: string }[];
+    scriptRows?: import('../CanvasScriptTable').CanvasScriptRow[];
     publicMaterialRole?: string;
     creativeArtifact?: Record<string, unknown>;
     agentWorkspace?: "project" | "scene";
@@ -76,6 +76,8 @@ export type CanvasNodeMetadata = {
     fontSize?: number;
     generationMode?: CanvasGenerationMode;
     dramaTask?: string;
+    composerTask?: string | null;
+    frameSequenceId?: string;
     ecommercePurposes?: string;
     ecommerceSizes?: string;
     ecommercePurpose?: string;

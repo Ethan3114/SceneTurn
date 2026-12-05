@@ -111,7 +111,8 @@ class CanvasOperation(WireModel):
     x: float | None = Field(default=None, allow_inf_nan=False)
     y: float | None = Field(default=None, allow_inf_nan=False)
     generation_mode: Literal["text", "image", "video"] | None = None
-    drama_task: Literal["text", "summary", "character", "prop", "scene", "plot", "shot", "clip", "join"] | None = None
+    drama_task: Literal["writing", "text", "summary", "character", "prop", "scene", "plot", "shot",
+                        "characterImage", "propImage", "sceneImage", "shotImage", "clip", "join"] | None = None
     media_type: Literal["image", "video", "audio"] | None = None
 
 
@@ -378,6 +379,8 @@ def _apply_canvas(run: AgentRun, data: dict, operations: list[CanvasOperation]) 
                 node = {"id": node_id, "type": "config", "metadata": {"generationMode": operation.generation_mode or "text", "composerContent": operation.text or ""}}
                 if operation.drama_task:
                     node["metadata"]["dramaTask"] = operation.drama_task
+                if node["metadata"]["generationMode"] in ("text", "image"):
+                    node["metadata"]["composerTask"] = operation.drama_task
             else:
                 node = {"id": node_id, "type": operation.media_type or "video", "metadata": {"status": "idle"}}
             node.update(title=operation.title or "创作内容", position={"x": operation.x if operation.x is not None else 80 + len(data["nodes"]) * 40, "y": operation.y if operation.y is not None else 100}, width=340, height=260)

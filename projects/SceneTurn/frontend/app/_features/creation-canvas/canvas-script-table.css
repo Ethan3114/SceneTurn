@@ -177,6 +177,10 @@
 .fmv-text-generator-footer button:hover { background: #353535; }
 .fmv-text-generator-footer .fmv-text-submit { background: #f4f4f4; color: #161616; border-radius: 16px; }
 .fmv-text-generator-footer button:disabled { opacity: .45; }
+.fmv-text-generator-footer > .fmv-text-menu-wrap { min-width: 0; }
+.fmv-text-generator-footer > .fmv-text-menu-wrap > button { max-width: 100%; }
+.fmv-text-generator-footer > .fmv-text-menu-wrap > button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fmv-text-generator-footer svg { flex: none; }
 .fmv-text-generator-footer .fmv-text-translate { margin-left: auto; }
 .fmv-text-menu-wrap { position: relative; }
 .fmv-text-menu { position: absolute; left: 0; top: calc(100% + 4px); z-index: 5; padding: 4px; border: 1px solid #454545; background: #292929; color: #eee; border-radius: 8px; min-width: 124px; box-shadow: 0 6px 22px #0005; }

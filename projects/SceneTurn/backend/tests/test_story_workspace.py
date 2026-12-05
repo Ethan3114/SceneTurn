@@ -102,6 +102,7 @@ def test_prepared_media_is_in_target_small_canvas_without_submission(workspace):
     assert {node["type"] for node in canvas["nodes"]} == {"text", "config", "image"}
     config = next(node for node in canvas["nodes"] if node["type"] == "config")
     assert config["metadata"]["generationMode"] == "image"
+    assert config["metadata"]["composerTask"] is None
     assert len(canvas["connections"]) == 2
     jobs = workspace["client"].get(f"/projects/{workspace['projectId']}/generations").json()["generations"]
     assert jobs == []

@@ -10,6 +10,47 @@ from test_codex_images import capable
 from test_generation_canvas import connection, node, save_canvas
 
 
+def test_canvas_requires_saved_purpose_before_rewrite_generation_and_translation(live_service):
+    with live_service.client() as client:
+        project = account_project(client)
+        envelope = client.get(f"/projects/{project}").json()
+        prompt = "按已连接资料完成创作。"
+        for kind, task, metadata, requested in (
+            ("config", "shotImage", {}, "image_prompt"),
+            ("config", "shotImage", {"composerTask": None}, "image_prompt"),
+            ("config", "shotImage", {"composerTask": "characterImage"}, "image_prompt"),
+            ("text", "text", {}, "text"),
+            ("text", "text", {"composerTask": None}, "translate"),
+            ("text", "summary", {"composerTask": "summary"}, "character"),
+        ):
+            mode = "image" if kind == "config" else "text"
+            source = node("source", kind, "创作", generationMode=mode, dramaTask=task, composerContent=prompt, **metadata)
+            result = node("result", mode, "创作结果")
+            envelope = save_canvas(client, envelope, [source, result], [connection("source", "result")])
+            body = {"sceneId": scene_id(envelope), "sourceNodeId": "source", "outputNodeId": "source" if mode == "image" else "result",
+                    "prompt": prompt, "expectedRevision": envelope["revision"], "operationId": str(uuid.uuid4())}
+            reply = client.post(f"/projects/{project}/text-generations", json={**body, "task": requested})
+            expected = "CANVAS_TASK_MISMATCH" if requested == "character" else "CANVAS_TASK_REQUIRED"
+            assert reply.status_code == 422 and reply.json()["error"]["code"] == expected
+            if mode == "image":
+                reply = client.post(f"/projects/{project}/canvas-image-jobs", json={
+                    **body, "outputNodeId": "result", "modelProfileId": "codex-image", "imagePromptSource": "direct",
+                    "width": 1024, "height": 1024,
+                })
+                assert reply.status_code == 422 and reply.json()["error"]["code"] == expected
+        for kind in ("config", "text"):
+            source = node("source", kind, "工作笔记", generationMode="text", dramaTask="writing", composerTask="writing", composerContent=prompt)
+            envelope = save_canvas(client, envelope, [source, node("result", "text", "创作结果")], [connection("source", "result")])
+            for requested in ("text", "translate"):
+                reply = client.post(f"/projects/{project}/text-generations", json={
+                    "sceneId": scene_id(envelope), "sourceNodeId": "source", "outputNodeId": "result", "task": requested,
+                    "prompt": prompt, "expectedRevision": envelope["revision"], "operationId": str(uuid.uuid4()), "modelProfileId": "deepseek-flash",
+                })
+                assert reply.status_code == 503 and reply.json()["error"]["code"] == "TEXT_NOT_CONFIGURED"
+        assert client.get(f"/projects/{project}/text-generations").json()["textGenerations"] == []
+        assert client.get(f"/projects/{project}/canvas-image-jobs").json()["jobs"] == []
+
+
 @pytest.mark.parametrize("confirm_on_create", [False, True])
 def test_canvas_image_uses_saved_links_and_explicit_approval(live_service, sample_input_media, confirm_on_create):
     with live_service.client() as owner, live_service.client() as other:
@@ -24,7 +65,7 @@ def test_canvas_image_uses_saved_links_and_explicit_approval(live_service, sampl
         asset_id = uploaded.json()["asset"]["id"]
         envelope = owner.get(f"/projects/{project}").json()
         prompt = "按@[node:look]绘制@[node:brief]。"
-        nodes = [node("source", "config", "分镜图", generationMode="image", dramaTask="shotImage", composerContent=prompt,
+        nodes = [node("source", "config", "分镜图", generationMode="image", dramaTask="shotImage", composerTask="shotImage", composerContent=prompt,
             modelProfileId="codex-image", imageWidth=1536, imageHeight=1024, outputNodeId="result"),
             node("result", "image", "分镜图结果", pendingResult=True),
             node("look", "image", "构图参考", storageKey=asset_id, content=f"/api/v1/assets/{asset_id}/content"),
@@ -117,14 +158,15 @@ def test_canvas_image_rejects_confirmation_when_connected_text_changes(live_serv
         _, claimed = pair(client, project)
         capable(client, claimed)
         envelope = client.get(f"/projects/{project}").json()
-        nodes = [node("source", "config", "分镜图", generationMode="image", composerContent="",
+        nodes = [node("source", "config", "分镜图", generationMode="image", dramaTask="shotImage", composerTask="shotImage", composerContent="",
             modelProfileId="codex-image", imageWidth=1024, imageHeight=1024, outputNodeId="result"),
             node("result", "image", "镜头结果", pendingResult=True), node("brief", "text", "描述", content="上午")]
         edges = [connection("brief", "source"), connection("source", "result")]
         envelope = save_canvas(client, envelope, nodes, edges)
         path = f"/projects/{project}/canvas-image-jobs"
         body = {"operationId": str(uuid.uuid4()), "expectedRevision": envelope["revision"], "sceneId": scene_id(envelope),
-            "sourceNodeId": "source", "outputNodeId": "result", "modelProfileId": "codex-image", "prompt": "", "width": 1024, "height": 1024}
+            "sourceNodeId": "source", "outputNodeId": "result", "modelProfileId": "codex-image", "prompt": "", "width": 1024, "height": 1024,
+            "imagePromptSource": "direct"}
         created = client.post(path, json=body)
         assert created.status_code == 201, created.text
         job_id = created.json()["job"]["id"]

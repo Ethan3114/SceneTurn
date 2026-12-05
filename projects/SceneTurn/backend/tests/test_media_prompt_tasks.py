@@ -25,18 +25,46 @@ from test_generation_canvas import connection, node
 
 def test_inline_image_rewrite_freezes_reference_order_without_a_text_output():
     prompt = "以 @[node:character] 为主角，在 @[node:beach] 的海边行走。"
-    source = node("frame", "config", "分镜图", generationMode="image", dramaTask="shotImage", composerContent=prompt)
+    source = node("frame", "config", "分镜图", generationMode="image", dramaTask="shotImage", composerTask="shotImage", composerContent=prompt)
     canvas = {"nodes": [source, node("beach", "image", "海岸", storageKey="shore"), node("character", "image", "人物", storageKey="actor")],
               "connections": [connection("beach", "frame"), connection("character", "frame")]}
     context = {"canvas": canvas, "videoResources": {}, "historicalSources": {}}
     request = {"task": "image_prompt", "sourceNodeId": "frame", "outputNodeId": "frame", "prompt": prompt}
-    _, _, composition = _compose(context, request)
+    _, _, composition = _compose(context, request, requested_task="image_prompt")
     freeze_prompt_review(request, source, composition)
     assert "outputNodeId" not in composition
     assert [item["storageKey"] for item in composition["inputs"]] == ["actor", "shore"]
     assert composition["inlineImageRewrite"] == {"imagePromptReferences": ["character", "beach"],
                                                 "imagePromptAppliedContext": {"texts": {}, "filmGuidance": {}}}
     assert composition["imagePromptKind"] == "shotImage"
+
+
+@pytest.mark.parametrize("kind,marker,script_rows", [
+    ("characterImage", {}, []), ("shotImage", {"plotSpawnOf": "scene"}, []),
+    ("shotImage", {}, [{"imageConfigId": "frame"}]), ("shotImage", {"composerTask": "shotImage"}, []),
+])
+def test_image_rewrite_uses_existing_specialized_or_selected_task(kind, marker, script_rows):
+    prompt = "沿用角色外形。"
+    source = node("frame", "config", "素材", generationMode="image", dramaTask=kind, composerContent=prompt, **marker)
+    context = {"canvas": {"nodes": [source, node("script", "text", "剧本", scriptRows=script_rows)], "connections": []},
+               "videoResources": {}, "historicalSources": {}}
+    request = {"task": "image_prompt", "sourceNodeId": "frame", "outputNodeId": "frame", "prompt": prompt}
+    source, _, composition = _compose(context, request, requested_task=request["task"])
+    freeze_prompt_review(request, source, composition)
+    assert composition["composerTask"] == kind
+    assert composition["imagePromptKind"] == kind
+    assert ("[toonflow/workflow]" in text_instruction(request["task"], source, prompt)) == (kind == "characterImage")
+
+
+def test_writing_task_keeps_its_saved_purpose_when_frozen_as_text():
+    source = node("notes", "text", "工作笔记", generationMode="text", dramaTask="writing", composerTask="writing", composerContent="组织这份笔记。")
+    context = {"canvas": {"nodes": [source, node("result", "text", "结果")], "connections": [connection("notes", "result")]},
+               "videoResources": {}, "historicalSources": {}}
+    request = {"task": "text", "sourceNodeId": "notes", "outputNodeId": "result", "prompt": "组织这份笔记。"}
+    source, _, composition = _compose(context, request, requested_task=request["task"])
+    freeze_prompt_review(request, source, composition)
+    assert composition["composerTask"] == "writing"
+    assert "根据用户指令和参考素材完成写作" in text_instruction(request["task"], source)
 
 
 def test_adopted_image_prompt_keeps_explicit_reference_order_and_complete_body():

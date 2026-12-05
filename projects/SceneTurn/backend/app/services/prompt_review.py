@@ -9,7 +9,7 @@ from app.services.projects import payload_digest
 
 def review_input_digest(source, composition):
     metadata = source.get("metadata", {})
-    keys = ("generationMode", "dramaTask", "filmGuidance", "modelProfileId", "imageWidth", "imageHeight", "videoSourceMode", "firstFrameNodeId",
+    keys = ("generationMode", "dramaTask", "composerTask", "filmGuidance", "modelProfileId", "imageWidth", "imageHeight", "videoSourceMode", "firstFrameNodeId",
             "lastFrameNodeId", "referenceVideoNodeId", "videoReferenceImageNodeIds", "generateAudio",
             "seconds", "vquality", "videoRatio", "frameSequenceId", "frameSegmentKey")
     return payload_digest({

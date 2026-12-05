@@ -67,7 +67,7 @@ export function prepareShotNodes(
     const config = existing ?? make(kind, position);
     if (!existing) {
       config.title = `${row.title || `镜头 ${index + 1}`} · ${kind === 'image' ? '分镜图' : '视频'}`;
-      config.metadata = { ...config.metadata, composerContent: `@[node:${source.id}]`, ...(kind === 'video' ? { videoSourceMode: 'frames', firstFrameNodeId: firstFrame?.id, lastFrameNodeId: lastFrame?.id, seconds: String(row.duration || 5) } : {}) };
+      config.metadata = { ...config.metadata, composerContent: `@[node:${source.id}]`, ...(kind === 'video' ? { videoSourceMode: 'frames', firstFrameNodeId: firstFrame?.id, lastFrameNodeId: lastFrame?.id, seconds: String(row.duration || 5) } : { composerTask: 'shotImage', dramaTask: 'shotImage' }) };
       nodes.push(config);
       links.push(linkNodes(source.id, config.id));
     }

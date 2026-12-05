@@ -22,6 +22,7 @@ from app.image_models import ImageJob
 from app.models import Asset, Budget, Canvas, Generation, Operation, Project, ProviderSettings, TextGeneration
 from app.services import canvas_video_inputs
 from app.services.prompt_review import apply_reviewed_prompt
+from app.services.prompts.creative_skills import CANVAS_IMAGE_TASKS
 from app.services.media import download_video, resolve_asset_path
 from app.services.projects import iso_timestamp, lock_write, require_project, require_revision
 from app.services.video_join import join_videos
@@ -359,9 +360,36 @@ def _compose_prompt(source: dict, inputs: list[dict], raw_prompt: str, *, accept
     return prompt, list(selected.values())
 
 
+def _require_composer_task(source: dict, nodes: list[dict], requested_task: str) -> None:
+    metadata = _node_metadata(source)
+    mode = metadata.get("generationMode")
+    if requested_task == "video_prompt" or source.get("type") not in ("text", "config") or mode not in ("text", "image"):
+        return
+    task = metadata.get("dramaTask")
+    supported = CANVAS_IMAGE_TASKS if mode == "image" else ("writing", "text", "summary", "character", "prop", "scene", "plot", "shot")
+    label = "图片" if mode == "image" else "文本"
+    if "composerTask" in metadata:
+        selected = metadata["composerTask"]
+    else:
+        selected = task
+        if task in ("shotImage", "text") and not any(metadata.get(key) for key in ("plotSpawnOf", "publicMaterialRole", "characterDesign", "scriptVersion", "frameSequenceId")):
+            from_script = mode == "image" and any(
+                isinstance(row, dict) and row.get("imageConfigId") == source["id"]
+                for node in nodes for row in (node.get("metadata", {}).get("scriptRows") or [])
+            )
+            if not from_script:
+                selected = None
+    if not isinstance(selected, str) or selected not in supported or selected != task:
+        raise AppError(422, "CANVAS_TASK_REQUIRED", f"请先选择{label}用途")
+    text_task = "text" if selected == "writing" else selected
+    expected = ("image", "image_prompt") if mode == "image" else (text_task, "translate")
+    if requested_task not in expected:
+        raise AppError(422, "CANVAS_TASK_MISMATCH", "当前请求与节点选择的用途不一致")
+
+
 def _canvas_composition(session: Session, project: Project, scene_id: str, source_node_id: str, raw_prompt: str, output_node_id: str | None,
         *, generation_mode: str = "video", output_type: str = "video", video_media: tuple = (), ignore_unassigned_media: bool = False,
-        include_connected_text: bool = False, text_image_input: bool = False) -> tuple[dict, str, dict]:
+        include_connected_text: bool = False, text_image_input: bool = False, requested_task: str | None = None) -> tuple[dict, str, dict]:
     scene_node(project, scene_id)
     canvas = session.scalar(select(Canvas).where(Canvas.project_id == project.id, Canvas.scene_id == scene_id, Canvas.owner_id == project.owner_id))
     if canvas is None:
@@ -370,19 +398,21 @@ def _canvas_composition(session: Session, project: Project, scene_id: str, sourc
         ready_videos=_ready_video_resources(session, project, scene_id),
         historical_sources=_historical_result_sources(session, project, scene_id, canvas.data_json["nodes"]),
         generation_mode=generation_mode, output_type=output_type, video_media=video_media, ignore_unassigned_media=ignore_unassigned_media,
-        include_connected_text=include_connected_text, text_image_input=text_image_input)
+        include_connected_text=include_connected_text, text_image_input=text_image_input, requested_task=requested_task)
 
 
 def _canvas_composition_snapshot(data: dict, source_node_id: str, raw_prompt: str, output_node_id: str | None,
         *, ready_videos: dict[str, dict], historical_sources: dict[str, str], generation_mode: str = "video", output_type: str = "video",
         video_media: tuple = (), ignore_unassigned_media: bool = False, include_connected_text: bool = False,
-        text_image_input: bool = False) -> tuple[dict, str, dict]:
+        text_image_input: bool = False, requested_task: str | None = None) -> tuple[dict, str, dict]:
     nodes = data["nodes"]
     nodes_by_id = {node["id"]: node for node in nodes}
     source = nodes_by_id.get(source_node_id)
     if source is None:
         raise AppError(404, "SOURCE_NODE_NOT_FOUND", "生成任务的来源节点不存在")
     metadata = _node_metadata(source)
+    if requested_task is not None:
+        _require_composer_task(source, nodes, requested_task)
     if source.get("type") == "config" and metadata.get("generationMode") not in {None, generation_mode}:
         raise AppError(422, "GENERATION_MODE_UNSUPPORTED", "节点选择的生成类型与当前请求不一致")
     source_prompt = _source_prompt(source)

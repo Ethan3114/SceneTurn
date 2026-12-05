@@ -68,6 +68,12 @@ def test_text_service_uses_saved_image_node_kind_and_reference_count():
     assert "JSON Schema" in prompt
     generic = {"type": "text", "metadata": {"generationMode": "text"}}
     assert not skill_names(text_instruction("text", generic, "整理一段工作笔记", 0))
+    script = {"type": "text", "metadata": {"generationMode": "text", "dramaTask": "text", "composerTask": "text"}}
+    assert skill_names(text_instruction("text", script, "写一场对白", 0)) == {"short-drama-write"}
+    assert not skill_names(text_instruction("translate", script, "写一场对白", 0))
+    for kind in ("config", "text"):
+        writing = {"type": kind, "metadata": {"generationMode": "text", "dramaTask": "writing", "composerTask": "writing"}}
+        assert text_instruction("text", writing, "整理工作笔记") == text_instruction("text", generic, "整理工作笔记")
 
 
 @pytest.mark.parametrize("task,kind", [("character", "character"), ("image_prompt", "characterImage")])

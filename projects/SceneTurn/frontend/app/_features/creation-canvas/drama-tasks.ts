@@ -1,10 +1,11 @@
 import type { CanvasNodeData } from './upstream/canvas';
 
 export type DramaTaskKind = 'text' | 'image' | 'video';
-export type DramaTaskId = 'text' | 'summary' | 'character' | 'prop' | 'scene' | 'plot' | 'shot' | 'characterImage' | 'propImage' | 'sceneImage' | 'shotImage' | 'clip' | 'join';
+export type DramaTaskId = 'writing' | 'text' | 'summary' | 'character' | 'prop' | 'scene' | 'plot' | 'shot' | 'characterImage' | 'propImage' | 'sceneImage' | 'shotImage' | 'clip' | 'join';
 export type DramaTask = { id: DramaTaskId; kind: DramaTaskKind; label: string; hint: string };
 
 export const DRAMA_TASKS: DramaTask[] = [
+  { id: 'writing', kind: 'text', label: '通用写作', hint: '根据要求和参考素材撰写或整理文字。' },
   { id: 'text', kind: 'text', label: '剧本创作', hint: '根据创意编写完整剧本，包含场景、人物动作、对白与互动选择。' },
   { id: 'summary', kind: 'text', label: '剧本摘要', hint: '概括这一集的故事、冲突与结局。' },
   { id: 'character', kind: 'text', label: '角色画像', hint: '描述角色的外貌、服装与特征，供角色图使用。' },
@@ -25,5 +26,34 @@ export function findDramaTask(id?: string): DramaTask {
 }
 
 export function nodeDramaTask(node: CanvasNodeData): DramaTask {
-  return findDramaTask(node.metadata?.dramaTask);
+  const { generationMode, dramaTask } = node.metadata ?? {};
+  const task = DRAMA_TASKS.find((entry) => entry.id === dramaTask);
+  if (generationMode === 'image' || generationMode === 'text') {
+    return task?.kind === generationMode ? task : findDramaTask(generationMode === 'image' ? 'shotImage' : 'text');
+  }
+  return findDramaTask(dramaTask);
+}
+
+const purposeOptions = {
+  image: DRAMA_TASKS.filter(task => task.kind === 'image'),
+  text: DRAMA_TASKS.filter(task => task.kind === 'text'),
+};
+
+export function canvasPurpose(node: CanvasNodeData, nodes: CanvasNodeData[]) {
+  const metadata = node.metadata ?? {};
+  const mode = metadata.generationMode;
+  if ((mode !== 'image' && mode !== 'text') || (node.type !== 'config' && node.type !== 'text')) return;
+  const options = purposeOptions[mode];
+  const task = options.find(option => option.id === metadata.dramaTask);
+  let value: DramaTaskId | '' = '';
+  if (task) {
+    if (metadata.composerTask !== undefined) {
+      if (metadata.composerTask === task.id) value = task.id;
+    } else if ((task.id !== 'shotImage' && task.id !== 'text') || metadata.plotSpawnOf || metadata.frameSequenceId ||
+      metadata.publicMaterialRole || metadata.characterDesign || metadata.scriptVersion ||
+      (task.id === 'shotImage' && nodes.some(item => item.metadata?.scriptRows?.some(row => row.imageConfigId === node.id)))) {
+      value = task.id;
+    }
+  }
+  return { value, options };
 }

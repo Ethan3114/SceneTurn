@@ -235,9 +235,10 @@ def execute_story_tool(session: Session, run: AgentRun, project: Project, name: 
         data = copy.deepcopy(canvas.data_json)
         ids = [new_id() for _ in range(3)]
         x = max((node.get("position", {}).get("x", 0) + node.get("width", 360) for node in data["nodes"]), default=0) + 80
+        purpose = {"composerTask": None} if body.media_type == "image" else {"dramaTask": "clip"}
         data["nodes"].extend([
             {"id": ids[0], "type": "text", "title": body.title + "提示词", "position": {"x": x, "y": 120}, "width": 360, "height": 320, "metadata": {"content": body.prompt}},
-            {"id": ids[1], "type": "config", "title": body.title, "position": {"x": x + 440, "y": 120}, "width": 400, "height": 460, "metadata": {"generationMode": body.media_type, "generationType": "generation", "dramaTask": "clip", "composerContent": body.prompt, "seconds": "5", "vquality": "720P"}},
+            {"id": ids[1], "type": "config", "title": body.title, "position": {"x": x + 440, "y": 120}, "width": 400, "height": 460, "metadata": {"generationMode": body.media_type, "generationType": "generation", **purpose, "composerContent": body.prompt, "seconds": "5", "vquality": "720P"}},
             {"id": ids[2], "type": body.media_type, "title": body.title + "候选", "position": {"x": x + 920, "y": 120}, "width": 400, "height": 300, "metadata": {}},
         ])
         data["connections"].extend([{"id": new_id(), "fromNodeId": ids[0], "toNodeId": ids[1]}, {"id": new_id(), "fromNodeId": ids[1], "toNodeId": ids[2]}])

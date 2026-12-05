@@ -226,7 +226,7 @@ def main() -> None:
                     snapshot = canvas.json()
                     nodes = snapshot["canvas"]["nodes"] + [
                         {"id": idea_id, "type": "text", "title": "真实创作输入", "position": {"x": 40, "y": len(completed) * 400}, "width": 300, "height": 220, "metadata": {"content": IDEA}},
-                        {"id": source_id, "type": "config", "title": task, "position": {"x": 440, "y": len(completed) * 400}, "width": 300, "height": 260, "metadata": {"generationMode": "text", "composerContent": PROMPTS[task], "dramaTask": task}},
+                        {"id": source_id, "type": "config", "title": task, "position": {"x": 440, "y": len(completed) * 400}, "width": 300, "height": 260, "metadata": {"generationMode": "text", "composerContent": PROMPTS[task], "dramaTask": task, "composerTask": task}},
                         {"id": output_id, "type": "text", "title": "真实文本结果", "position": {"x": 840, "y": len(completed) * 400}, "width": 340, "height": 260, "metadata": {"pendingResult": True}},
                     ]
                     connections = snapshot["canvas"]["connections"] + [{"id": str(uuid.uuid4()), "fromNodeId": idea_id, "toNodeId": source_id}, {"id": str(uuid.uuid4()), "fromNodeId": source_id, "toNodeId": output_id}]

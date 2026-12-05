@@ -26,7 +26,7 @@ from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, dig
 from app.services.projects import get_operation, iso_timestamp, lock_write, record_project_version, require_project, require_revision, save_operation
 from app.services.prompts.text import text_prompt_version
 from app.services.text_provider import RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
-from app.services.providers import freeze_selection, frozen_key
+from app.services.providers import freeze_selection, frozen_key, profile, project_defaults
 from app.services.qwen import complete_qwen, endpoint as qwen_endpoint, request_body as qwen_request_body
 
 
@@ -97,7 +97,8 @@ def _settle(session: Session, job: TextGeneration, actual: int, usage: dict | No
 
 def text_instruction(task: str, source: dict, instruction: str = "", reference_count: int = 0, video_mode: str = "text") -> str:
     metadata = source.get("metadata", {})
-    if task == "text" and metadata.get("generationMode") == "text" and (source["type"] == "text" or metadata.get("scriptVersion") == "legacy"):
+    legacy_writing = "composerTask" not in metadata and (source.get("type") == "text" or metadata.get("scriptVersion") == "legacy")
+    if task == "text" and metadata.get("generationMode") == "text" and (metadata.get("dramaTask") == "writing" or legacy_writing):
         return '根据用户指令和参考素材完成写作或翻译。仅返回形如 {"text":"正文"} 的 JSON 对象，正文保留要求的结构。'
     return task_instructions(task, instruction, reference_count, image_kind=metadata.get("dramaTask"), video_mode=video_mode)
 
@@ -142,10 +143,11 @@ def create_text_job(session: Session, project_id: str, user: User, payload: dict
         TextGeneration.status.in_(("queued", "submitting", "running")),
     ).limit(1)):
         raise AppError(409, "IMAGE_PROMPT_REWRITE_ACTIVE", "当前节点正在改写提示词")
-    selection = freeze_selection(session, user.id, project, "text", payload.get("modelProfileId"))
-    qwen = selection["providerId"] == "aliyun-qwen"
+    model_id = payload.get("modelProfileId") or project_defaults(project)["text"]
+    qwen = profile(model_id, "text")["providerId"] == "aliyun-qwen"
     source, source_digest, composition = _canvas_composition(session, project, payload["sceneId"], payload["sourceNodeId"], payload["prompt"],
-        output_id, **composition_options(payload, qwen))
+        output_id, requested_task=payload["task"], **composition_options(payload, qwen))
+    selection = freeze_selection(session, user.id, project, "text", model_id)
     freeze_prompt_review(payload, source, composition)
     reference_ids = [item.get("storageKey") or item.get("assetId") for item in composition["inputs"] if item["type"] == "image"]
     previews = _video_preview_images(session, project, payload, composition, selection["capabilities"]["maxReferences"]) if qwen and payload["task"] == "video_prompt" else reference_ids

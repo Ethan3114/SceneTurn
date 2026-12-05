@@ -38,9 +38,9 @@ def _job_view(row: dict) -> dict:
     return text_view(TextGeneration(**row))
 
 
-def _compose(context: dict, payload: dict) -> tuple[dict, str, dict]:
+def _compose(context: dict, payload: dict, *, requested_task: str | None = None) -> tuple[dict, str, dict]:
     return _canvas_composition_snapshot(context["canvas"], payload["sourceNodeId"], payload["prompt"], text_output_node(payload),
-        ready_videos=context["videoResources"], historical_sources=context["historicalSources"], **composition_options(payload))
+        ready_videos=context["videoResources"], historical_sources=context["historicalSources"], requested_task=requested_task, **composition_options(payload))
 
 
 class CloudBaseTextRepository:
@@ -92,7 +92,7 @@ class CloudBaseTextRepository:
         maximum = payload.get("maxTokens") or self.settings.text_max_output_tokens
         if maximum > self.settings.text_max_output_tokens:
             raise AppError(422, "TEXT_OUTPUT_LIMIT", "本次输出Token上限超过平台配置")
-        source, source_digest, composition = _compose(context, payload)
+        source, source_digest, composition = _compose(context, payload, requested_task=payload["task"])
         freeze_prompt_review(payload, source, composition)
         image_count = sum(item["type"] == "image" for item in composition["inputs"])
         instruction = text_instruction(payload["task"], source, payload["prompt"], image_count, video_prompt_mode(payload))

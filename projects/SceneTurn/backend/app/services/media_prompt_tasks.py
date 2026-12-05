@@ -44,6 +44,9 @@ def video_prompt_mode(payload: dict) -> str:
 
 
 def freeze_prompt_review(payload: dict, source: dict, composition: dict) -> None:
+    metadata = source.get("metadata", {})
+    if payload["task"] != "video_prompt" and metadata.get("generationMode") in ("text", "image") and metadata.get("dramaTask"):
+        composition["composerTask"] = metadata["dramaTask"]
     if payload["task"] not in MEDIA_PROMPT_TASKS:
         return
     composition["reviewInputDigest"] = review_input_digest(source, composition)
