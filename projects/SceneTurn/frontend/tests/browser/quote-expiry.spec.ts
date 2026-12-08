@@ -1,5 +1,5 @@
 import { expect, test, type Locator } from '@playwright/test';
-import { addCanvasNode, createProjectFromList, enterManualStudio } from './manual-studio';
+import { addCanvasNode, createHistoricalQuote, createProjectFromList, enterManualStudio } from './manual-studio';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -19,7 +19,7 @@ async function renderedViewport(node: Locator) {
   });
 }
 
-test('过期报价和未保存编辑分别提示，重新报价始终等待用户确认', async ({ page }, info) => {
+test('历史报价标记过期与未保存编辑，返回当前输入时保留已保存的报价', async ({ page }, info) => {
   page.setDefaultTimeout(8000);
   let confirmRequests = 0;
   page.on('request', (request) => {
@@ -54,10 +54,9 @@ test('过期报价和未保存编辑分别提示，重新报价始终等待用�
   await expect(sourceNode.locator('[data-node-panel]').getByTestId('generation-prompt')).toBeVisible();
   await expect(sourceNode.getByTestId('canvas-node-body').getByTestId('generation-prompt')).toHaveCount(0);
   await sourceNode.getByTestId('generation-prompt').fill(`清晨的空旷车站，固定镜头，阳光照进候车大厅。参考@[node:${textId}]。`);
-  await expect(sourceNode.getByTestId('generation-quote')).toBeEnabled();
-  const firstQuoteResponse = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/generations/quote'));
-  await sourceNode.getByTestId('generation-quote').click();
-  const first = (await (await firstQuoteResponse).json()).generation as { id: string; projectRevision: number; reservedCents: number; sourceNodeId: string; outputNodeId: string; input: { sourcePrompt: string; prompt: string; inputs: Array<{ nodeId: string }> } };
+  await page.getByTestId('canvas-save').click();
+  await expect(page.getByTestId('save-status')).toContainText('已保存');
+  const first = await createHistoricalQuote(page, projectId!, sourceId!);
   expect(first.sourceNodeId).toBe(sourceId);
   expect(first.outputNodeId).toBeTruthy();
   expect(first.outputNodeId).not.toBe(sourceId);
@@ -69,8 +68,9 @@ test('过期报价和未保存编辑分别提示，重新报价始终等待用�
   expect(first.input.sourcePrompt).toContain(`@[node:${textId}]`);
   expect(first.input.prompt).toContain('【文本1】');
   expect(first.input.prompt).toContain('镜头验证输入');
-  expect(first.input.inputs.map((input) => input.nodeId)).toEqual([textId]);
+  expect(first.input.inputs?.map((input) => input.nodeId)).toEqual([textId]);
   const review = page.getByRole('dialog', { name: '核对视频生成' });
+  await sourceNode.locator(`[data-task-id="${first.id}"]`).getByTestId('generation-open-review').click();
   await expect(review.getByTestId('generation-confirm')).toBeEnabled();
   await review.getByRole('button', { name: '返回编辑' }).click();
   const oldCard = page.locator(`[data-task-id="${first.id}"]`);
@@ -146,18 +146,17 @@ test('过期报价和未保存编辑分别提示，重新报价始终等待用�
   await expect(review.getByTestId('generation-confirm')).toHaveCount(0);
   await expect(review.getByTestId('quote-unsaved-message')).toHaveCount(0);
 
-  const nextQuoteResponse = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/generations/quote'));
-  const nextSaveResponse = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname.includes('/canvases/'));
-  await review.getByRole('button', { name: '按当前输入重新核对', exact: true }).click();
-  const second = (await (await nextQuoteResponse).json()).generation as { id: string; projectRevision: number; status: string; reservedCents: number; outputNodeId: string };
-  const nextSaved = await (await nextSaveResponse).json() as { revision: number };
+  await review.getByTestId('generation-requote').click();
+  await expect(review).toHaveCount(0);
+  await expect(sourceNode.getByTestId('generation-prompt')).toBeVisible();
+  const second = await createHistoricalQuote(page, projectId!, sourceId!);
   expect(second.id).not.toBe(first.id);
-  expect(nextSaved.revision).toBeGreaterThan(saved.revision);
-  expect(second.projectRevision).toBe(nextSaved.revision);
+  expect(second.projectRevision).toBeGreaterThan(saved.revision);
   expect(second.outputNodeId).not.toBe(first.outputNodeId);
   expect(second.status).toBe('awaiting_confirmation');
   expect(second.reservedCents).toBe(0);
   const newCard = page.locator(`[data-task-id="${second.id}"]`);
+  await newCard.getByTestId('generation-open-review').click();
   await expect(review.getByTestId('generation-review')).toHaveAttribute('data-task-id', second.id);
   await expect(review.getByTestId('generation-confirm')).toBeVisible();
   await review.getByRole('button', { name: '返回编辑' }).click();
@@ -169,12 +168,15 @@ test('过期报价和未保存编辑分别提示，重新报价始终等待用�
   await expect(review.getByTestId('quote-unsaved-message')).toBeVisible();
   await expect(review.getByTestId('quote-expired-message')).toHaveCount(0);
   await expect(review.getByTestId('generation-confirm')).toHaveCount(0);
-  const finalQuoteResponse = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/generations/quote'));
-  await review.getByRole('button', { name: '保存当前输入并重新核对', exact: true }).click();
-  const third = (await (await finalQuoteResponse).json()).generation as { id: string; status: string; reservedCents: number; input: { prompt: string } };
+  await review.getByTestId('generation-requote').click();
+  await expect(review).toHaveCount(0);
+  await page.getByTestId('canvas-save').click();
+  await expect(page.getByTestId('save-status')).toContainText('已保存');
+  const third = await createHistoricalQuote(page, projectId!, sourceId!);
   expect(third.input.prompt).toContain('傍晚');
   expect(third.status).toBe('awaiting_confirmation');
   expect(third.reservedCents).toBe(0);
+  await sourceNode.locator(`[data-task-id="${third.id}"]`).getByTestId('generation-open-review').press('Enter');
   await expect(review.getByTestId('generation-review')).toHaveAttribute('data-task-id', third.id);
   await expect(review.getByTestId('generation-confirm')).toBeVisible();
   await review.getByRole('button', { name: '返回编辑' }).click();
@@ -218,22 +220,12 @@ test('来源视频节点展示正式接口创建的待确认报价', async ({ pa
   if (!canvas || !source) throw new Error('真实保存结果缺少来源视频节点');
   const prompt = source.metadata.composerContent ?? source.metadata.prompt;
   expect(prompt).toBe('树林中的清晨，固定镜头，光线自然。');
-  const quoted = await page.evaluate(async ({ id, sceneId, sourceNodeId, text }) => {
-    const response = await fetch(`/api/v1/projects/${id}/generations/quote`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sceneId, sourceNodeId, prompt: text, duration: 5, resolution: '720P', operationId: crypto.randomUUID() }),
-    });
-    return { status: response.status, body: await response.json() };
-  }, { id: projectId, sceneId: canvas.sceneId, sourceNodeId: sourceId, text: prompt });
-  expect(quoted.status).toBe(201);
-  const generation = quoted.body.generation as { id: string; sourceNodeId: string; outputNodeId: string | null; status: string; reservedCents: number; remoteTaskId: string | null };
+  const generation = await createHistoricalQuote(page, projectId!, sourceId!, false);
   expect(generation.sourceNodeId).toBe(sourceId);
   expect(generation.outputNodeId).toBeNull();
   expect(generation.status).toBe('awaiting_confirmation');
   expect(generation.reservedCents).toBe(0);
   expect(generation.remoteTaskId).toBeNull();
-  await page.reload();
-  await sourceNode.getByTestId('canvas-node-header').click();
   const task = sourceNode.locator(`[data-task-id="${generation.id}"]`);
   await expect(task).toBeVisible();
   await task.getByTestId('generation-open-review').press('Enter');
@@ -328,7 +320,7 @@ test('组合提示词超过20000字符时保留节点且不增加服务器版本
   const text = page.locator(`[data-testid="canvas-node"][data-node-id="${authored.textId}"]`);
   await source.getByTestId('canvas-node-header').click();
   await expect(source.getByTestId('generation-input-problem')).toHaveCount(0);
-  await expect(source.getByTestId('generation-quote')).toBeEnabled();
+  await expect(source.getByTestId('video-prompt-rewrite')).toBeVisible();
   const count = await page.getByTestId('canvas-node').count();
   await text.getByTestId('canvas-node-body').dblclick();
   await text.getByTestId('canvas-text').fill('甲'.repeat(19991));

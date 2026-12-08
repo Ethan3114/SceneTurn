@@ -5,26 +5,31 @@ import { canMergeCanvasEdits, mergeCanvasSnapshots } from '@/app/_features/creat
 
 const origin = inject('isolatedApiOrigin');
 
-it('图片输入框接收远端成稿时保留本地修改过的参考内容和连线', async () => {
+it.each(['image', 'video'] as const)('%s 输入框接收远端成稿时保留本地修改过的参考内容和连线', async (kind) => {
   const actual = await actualCanvas();
   const initial = structuredClone(actual.baseline.canvas);
-  const image = initial.nodes[1];
-  image.type = 'config';
-  image.metadata = { generationMode: 'image', dramaTask: 'shotImage', composerContent: '根据参考生成分镜。' };
-  initial.connections.push({ id: crypto.randomUUID(), fromNodeId: actual.textId, toNodeId: image.id });
+  const generator = initial.nodes[1];
+  generator.type = 'config';
+  generator.metadata = { generationMode: kind, dramaTask: kind === 'image' ? 'shotImage' : 'clip', composerContent: '根据参考生成分镜。' };
+  initial.connections.push({ id: crypto.randomUUID(), fromNodeId: actual.textId, toNodeId: generator.id });
   const base = await actual.save(initial, actual.baseline.revision);
   const revision = structuredClone(base.canvas);
-  revision.nodes[1].metadata = { ...image.metadata, composerContent: '车站的高窗迎来晨光。', imagePromptAppliedContext: { texts: {}, filmGuidance: {} } };
+  const contextKey = kind === 'image' ? 'imagePromptAppliedContext' : 'videoPromptAppliedContext';
+  revision.nodes[1].metadata = { ...generator.metadata, composerContent: '车站的高窗迎来晨光。', [contextKey]: { texts: {}, filmGuidance: {} } };
   const remote = await actual.save(revision, base.revision);
   const local = structuredClone(base.canvas);
   local.nodes[0].metadata!.content = '改为夜晚的车站';
-  expect(mergeCanvasSnapshots(base.canvas, local, remote.canvas).nodes[1].metadata).toEqual(image.metadata);
+  expect(mergeCanvasSnapshots(base.canvas, local, remote.canvas).nodes[1].metadata).toEqual(generator.metadata);
   local.nodes[0] = base.canvas.nodes[0];
   local.connections = [];
-  expect(mergeCanvasSnapshots(base.canvas, local, remote.canvas).nodes[1].metadata).toEqual(image.metadata);
+  expect(mergeCanvasSnapshots(base.canvas, local, remote.canvas).nodes[1].metadata).toEqual(generator.metadata);
   local.connections = base.canvas.connections;
   local.viewport.x += 32;
   expect(mergeCanvasSnapshots(base.canvas, local, remote.canvas).nodes[1].metadata).toEqual(remote.canvas.nodes[1].metadata);
+  if (kind === 'video') {
+    local.nodes[1].metadata!.seconds = '8';
+    expect(mergeCanvasSnapshots(base.canvas, local, remote.canvas).nodes[1].metadata).toEqual(local.nodes[1].metadata);
+  }
   await actual.logout();
 });
 

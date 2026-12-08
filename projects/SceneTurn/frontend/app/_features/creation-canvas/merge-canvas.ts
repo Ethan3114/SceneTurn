@@ -59,7 +59,13 @@ export function mergeCanvasSnapshots(base: CanvasSnapshot, local: CanvasSnapshot
   const baseById = byId(base.nodes), localById = byId(local.nodes), remoteById = byId(remote.nodes);
   const nodes = mergeItems(base.nodes, local.nodes, remote.nodes).map(node => {
     const before = baseById[node.id], edited = localById[node.id], incoming = remoteById[node.id];
-    if (!before || !edited || !incoming?.metadata?.imagePromptAppliedContext || incoming.metadata.composerContent === before.metadata?.composerContent) return node;
+    if (!before || !edited || !incoming?.metadata || incoming.metadata.composerContent === before.metadata?.composerContent) return node;
+    if (incoming.metadata.videoPromptAppliedContext) {
+      if (sameValue(videoRewriteInputs(base, before), videoRewriteInputs(local, edited))) return node;
+      return { ...node, metadata: { ...node.metadata, composerContent: edited.metadata?.composerContent,
+        videoPromptAppliedContext: edited.metadata?.videoPromptAppliedContext } };
+    }
+    if (!incoming.metadata.imagePromptAppliedContext) return node;
     if (sameValue(imageRewriteInputs(base, before), imageRewriteInputs(local, edited))) return node;
     return { ...node, metadata: { ...node.metadata, composerContent: edited.metadata?.composerContent,
       imagePromptReferences: edited.metadata?.imagePromptReferences, imagePromptAppliedContext: edited.metadata?.imagePromptAppliedContext } };
@@ -70,6 +76,16 @@ export function mergeCanvasSnapshots(base: CanvasSnapshot, local: CanvasSnapshot
     nodes,
     connections: mergeItems(base.connections, local.connections, remote.connections).filter((edge) => nodeIds.has(edge.fromNodeId) && nodeIds.has(edge.toNodeId)),
     viewport: mergeValue(base.viewport, local.viewport, remote.viewport) as CanvasSnapshot['viewport'],
+  };
+}
+
+function videoRewriteInputs(canvas: CanvasSnapshot, node: CanvasNodeData) {
+  const metadata = node.metadata;
+  return {
+    prompt: metadata?.composerContent ?? metadata?.prompt, guidance: metadata?.filmGuidance,
+    settings: [metadata?.dramaTask, metadata?.videoSourceMode, metadata?.seconds, metadata?.vquality, metadata?.videoRatio],
+    references: [metadata?.firstFrameNodeId, metadata?.lastFrameNodeId, metadata?.referenceVideoNodeId, metadata?.videoReferenceImageNodeIds],
+    inputs: buildNodeGenerationInputs(node.id, canvas.nodes, canvas.connections),
   };
 }
 

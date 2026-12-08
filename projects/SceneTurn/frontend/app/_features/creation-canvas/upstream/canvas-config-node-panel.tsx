@@ -6,7 +6,7 @@ import { canvasImageCharge, canvasImageSize, imageRatioFor } from '../canvas-ima
 import { CanvasFilmControls, PromptPresets } from '../CanvasFilmControls';
 import { CanvasImageSpecs } from '../CanvasImageSpecs';
 import { CanvasPurposeSelect, type CanvasPurposeChoice } from '../CanvasPurposeSelect';
-import { canvasVideoModeOptions, canvasVideoModeSupported, canvasVideoRatio, canvasVideoRatios, canvasVideoReferenceImageIds, videoSourceLabels, type CanvasVideoSourceMode } from '../canvas-video-settings';
+import { canvasVideoModeOptions, canvasVideoModeSupported, canvasVideoRatio, canvasVideoRatios, canvasVideoReferenceImageIds, videoSourceLabels, type CanvasVideoCharge, type CanvasVideoSourceMode } from '../canvas-video-settings';
 import { nodeDramaTask } from '../drama-tasks';
 import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata } from './canvas';
 import { imagePromptInputs, type NodeGenerationInput } from './canvas-node-generation';
@@ -41,10 +41,12 @@ type Props = {
   rewriteControl?: { label: string; run: () => void };
   imageSubmissionPending: boolean;
   imageBaseMicros?: number | null;
+  videoCharge?: CanvasVideoCharge;
+  videoSubmissionPending?: boolean;
   joinDuration?: { count: number; seconds: number | null; estimated: boolean };
   onConfigChange: (id: string, patch: Partial<CanvasNodeMetadata>) => void;
-  onGenerate: (id: string, imageAuthorization?: CanvasImageAuthorization) => void;
-  onRewriteImagePrompt: () => void;
+  onGenerate: (id: string, imageAuthorization?: CanvasImageAuthorization, videoMaxChargeCents?: number) => void;
+  onRewritePrompt: () => void;
   onDisconnectReference: (fromNodeId: string, toNodeId: string) => void;
   onStartReferenceSelection: (id: string) => void;
 };
@@ -127,11 +129,12 @@ function VideoReferenceImages({ images, selectedIds, maxImages, inputProblem, on
   </section>;
 }
 
-function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, nodes, connections, connectedNodes, inputs, model, models, selectedProfile, defaultProfile, textServiceLabel, textConnected, busy, canGenerate, purpose, inputProblem, rewriteInputProblem, rewriting, rewriteStatus, rewriteControl, imageSubmissionPending, imageBaseMicros, joinDuration, onConfigChange, onGenerate, onRewriteImagePrompt, onDisconnectReference, onStartReferenceSelection }: Props) {
+function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, nodes, connections, connectedNodes, inputs, model, models, selectedProfile, defaultProfile, textServiceLabel, textConnected, busy, canGenerate, purpose, inputProblem, rewriteInputProblem, rewriting, rewriteStatus, rewriteControl, imageSubmissionPending, imageBaseMicros, videoCharge, videoSubmissionPending, joinDuration, onConfigChange, onGenerate, onRewritePrompt, onDisconnectReference, onStartReferenceSelection }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [openMenu, setOpenMenu] = useState<Menu | null>(null);
   const task = nodeDramaTask(node);
   const isVideo = task.kind === 'video' && task.id !== 'join';
+  const inlineVideo = isVideo && videoCharge !== undefined;
   const isImage = task.kind === 'image';
   const missingPurpose = purpose?.value === '';
   const capabilities = selectedProfile?.capabilities;
@@ -241,7 +244,11 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
   const textCount = Array.from(visiblePrompt).length + linkedMedia.reduce((total, item) => total + (item.type === 'text' ? Array.from(item.text ?? '').length : 0), 0);
   const actionId = task.kind === 'text' ? 'text-generation-start' : task.id === 'join' ? 'generation-join' : task.kind === 'image' ? 'image-generation-prepare' : 'generation-quote';
   const actionLabel = task.kind === 'text' ? `生成${task.label}` : task.id === 'join' ? '拼接成片'
-    : task.kind === 'image' ? '生成图片' : '使用文字模型撰写视频提示词 · sd25-pe';
+    : isImage ? '生成图片' : inlineVideo ? '生成视频' : '使用文字模型撰写视频提示词 · sd25-pe';
+  const rewriteLabel = isVideo ? '使用 sd25-pe 改写视频提示词' : '改写提示词';
+  const rewriteHint = missingPurpose ? '请先选择图片用途' : rewriteInputProblem || rewriteLabel;
+  const mediaSubmissionBlocked = (isImage && (imageSubmissionPending || !imageCharge?.authorization))
+    || (inlineVideo && (videoSubmissionPending || videoCharge.maxChargeCents == null));
   return (
     <div ref={panelRef} className="canvas-config-card" data-testid="generation-config" data-kind={task.id === 'join' ? 'join' : task.kind} data-with-references={positionedReferences || undefined} data-canvas-no-zoom onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()} onKeyDown={(event) => {
     if (event.key === 'Escape' && openMenu) {
@@ -283,9 +290,10 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
           {inputProblem && !(openMenu === 'references' && maxReferenceImages > 0) && <p className={waitingForFirstFrame ? 'canvas-config-note' : 'sr-only'} data-testid="generation-input-problem" role="status">{inputProblem}</p>}
         </div>
         {(isVideo || isImage) && <div className="fmv-media-count">
-          {isImage && rewriteStatus && <span role="status" data-testid="image-rewrite-status">{rewriteStatus}</span>}
+          {rewriteStatus && <span role="status" data-testid={isVideo ? 'video-rewrite-status' : 'image-rewrite-status'}>{rewriteStatus}</span>}
           {rewriteControl && <button type="button" disabled={busy} onClick={rewriteControl.run}>{rewriteControl.label}</button>}
           {imageCharge?.label && <span data-testid="image-generation-cost">{imageCharge.label}</span>}
+          {isVideo && videoCharge && <span data-testid="video-generation-cost">{videoCharge.label}</span>}
           <span aria-label="总字数">总字数 {textCount}</span>
         </div>}
         <footer className="canvas-config-footer" aria-label="生成参数">
@@ -305,9 +313,9 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
           </GeneratorMenu>}
           {isImage && purpose && <CanvasPurposeSelect purpose={purpose} label="图片用途" disabled={busy || rewriting} onFocus={() => setOpenMenu(null)} />}
           {isVideo && capabilities?.audio && <button type="button" title="生成声音" aria-label="生成声音" aria-pressed={node.metadata?.generateAudio !== 'false'} onClick={() => onConfigChange(node.id, { generateAudio: node.metadata?.generateAudio === 'false' ? 'true' : 'false' })}>{node.metadata?.generateAudio === 'false' ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>}
-          {isImage && <button type="button" aria-label="改写提示词" title={missingPurpose ? '请先选择图片用途' : rewriteInputProblem || '改写提示词'} className="canvas-config-rewrite" data-testid="image-prompt-rewrite"
-            disabled={missingPurpose || busy || rewriting || Boolean(rewriteInputProblem)} aria-busy={rewriting} onClick={onRewriteImagePrompt}><Sparkle size={20} fill="currentColor" strokeWidth={1.25} aria-hidden="true" /></button>}
-          <button type="button" aria-label={actionLabel} title={missingPurpose ? '请先选择图片用途' : inputProblem || actionLabel} className="canvas-config-action" data-testid={actionId} disabled={missingPurpose || busy || !canGenerate || (task.kind === 'text' && !textConnected) || (isImage && (rewriting || imageSubmissionPending || !imageCharge?.authorization))} onClick={() => onGenerate(node.id, imageCharge?.authorization)}><ArrowUp size={18} aria-hidden="true" /></button>
+          {(isImage || inlineVideo) && <button type="button" aria-label={isVideo ? '改写视频提示词' : '改写提示词'} title={rewriteHint} className="canvas-config-rewrite" data-testid={isVideo ? 'video-prompt-rewrite' : 'image-prompt-rewrite'}
+            disabled={missingPurpose || busy || rewriting || Boolean(rewriteInputProblem)} aria-busy={rewriting} onClick={onRewritePrompt}><Sparkle size={20} fill="currentColor" strokeWidth={1.25} aria-hidden="true" /></button>}
+          <button type="button" aria-label={actionLabel} title={missingPurpose ? '请先选择图片用途' : inputProblem || actionLabel} className="canvas-config-action" data-testid={actionId} disabled={missingPurpose || busy || !canGenerate || (task.kind === 'text' && !textConnected) || rewriting || mediaSubmissionBlocked} onClick={() => onGenerate(node.id, imageCharge?.authorization, videoCharge?.maxChargeCents)}><ArrowUp size={18} aria-hidden="true" /></button>
         </footer>
       </div>
     </div>

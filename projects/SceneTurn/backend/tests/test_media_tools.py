@@ -394,6 +394,9 @@ def test_join_real_worker_preserves_order_duration_audio_and_restart(media_servi
         probe = ffprobe(output)
         duration = sum(asset["durationMs"] for asset in assets) / 1000
         assert float(probe["format"]["duration"]) == pytest.approx(duration, abs=0.12)
+        assert ready["assetDurationMs"] == round(float(probe["format"]["duration"]) * 1000)
+        listed = client.get(f"/projects/{envelope['project']['id']}/generations").json()["generations"]
+        assert next(item for item in listed if item["id"] == ready["id"])["assetDurationMs"] == ready["assetDurationMs"]
         video = next(stream for stream in probe["streams"] if stream["codec_type"] == "video")
         assert video["width"] == assets[0]["width"] and video["height"] == assets[0]["height"]
         assert any(stream["codec_type"] == "audio" for stream in probe["streams"])

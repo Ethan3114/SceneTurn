@@ -1,22 +1,30 @@
 import { expect, test } from '@playwright/test';
 import { addCanvasNode, createProjectFromList, enterManualStudio } from './manual-studio';
 
-test('视频画布先检查提示词写作服务，再允许请求视频报价', async ({ page }) => {
+test('手动画布的视频改写和生成分别提供入口，保存手写正文后可继续编辑', async ({ page }) => {
   await page.goto('/zh-CN/account');
   await page.getByTestId('auth-mode-register').click();
   await page.getByTestId('auth-email').fill(`prompt-review-${crypto.randomUUID()}@example.com`);
   await page.getByTestId('auth-password').fill(crypto.randomUUID());
   await page.getByTestId('auth-submit').click();
   await expect(page).toHaveURL(/\/projects$/);
-  await createProjectFromList(page, '视频提示词审阅');
+  await createProjectFromList(page, '视频节点提示词');
   await enterManualStudio(page);
   const video = await addCanvasNode(page, 'video');
-  await video.getByTestId('generation-prompt').fill('雨停后，一位乘客在候车亭合上伞。');
-  await video.getByRole('button', { name: '使用文字模型撰写视频提示词 · sd25-pe' }).click();
-  await expect(page.locator('.fmv-studio-error')).toContainText(/文字|凭据/);
+  const prompt = '雨停后，一位乘客在候车亭合上伞。';
+  const nodeId = await video.getAttribute('data-node-id');
+  await video.getByTestId('generation-prompt').fill(prompt);
+  await expect(video.getByTestId('video-prompt-rewrite')).toBeVisible();
+  await expect(video.getByRole('button', { name: '生成视频', exact: true })).toBeVisible();
+  await page.getByTestId('canvas-save').click();
+  await expect(page.getByTestId('save-status')).toContainText('已保存');
   const projectId = new URL(page.url()).searchParams.get('id');
-  const response = await page.request.get(`/api/v1/projects/${projectId}/generations`);
-  expect(response.ok()).toBe(true);
-  expect((await response.json()).generations).toHaveLength(0);
+  const project = await page.request.get(`/api/v1/projects/${projectId}`);
+  expect(project.ok()).toBe(true);
+  const { canvases } = await project.json();
+  const saved = canvases.flatMap((canvas: {nodes: {id: string; metadata: {composerContent?: string; prompt?: string}}[]}) => canvas.nodes);
+  const source = saved.find((node: {id: string}) => node.id === nodeId);
+  expect(source.metadata.composerContent ?? source.metadata.prompt).toBe(prompt);
+  expect(saved.some((node: {metadata?: {promptDraftFor?: string}}) => node.metadata?.promptDraftFor === nodeId)).toBe(false);
   await expect(page.getByTestId('generation-confirm')).toHaveCount(0);
 });

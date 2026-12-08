@@ -106,6 +106,34 @@ def test_plain_source_preserves_original_prompt_and_optional_output(live_service
         assert generation["input"]["request"]["prompt"] == "固定镜头，清晨车站。"
 
 
+def test_direct_video_validates_saved_prompt_and_charge_before_reserving(live_service):
+    client, _ = registered_client(live_service)
+    stranger, _ = registered_client(live_service)
+    with closing(client), closing(stranger):
+        prompt = "傍晚的列车缓缓进站。"
+        envelope = save_canvas(client, create_project(client), [
+            node("source", "config", "站台", generationMode="video", dramaTask="clip", composerContent=prompt, outputNodeId="out"),
+            node("out", "video", "站台视频"),
+        ], [connection("source", "out")])
+        path = f"/projects/{envelope['project']['id']}/generations"
+        body = {"sceneId": scene_id(envelope), "sourceNodeId": "source", "outputNodeId": "out", "prompt": prompt,
+                "duration": 5, "resolution": "720P", "videoInputMode": "text", "operationId": str(uuid.uuid4()),
+                "expectedRevision": envelope["revision"], "authorizedCents": 300}
+        assert error_code(stranger.post(path + "/submit", json=body), 404) == "PROJECT_NOT_FOUND"
+        for change, status, code in [
+            ({"expectedRevision": envelope["revision"] - 1}, 409, "REVISION_CONFLICT"),
+            ({"prompt": "旧稿"}, 409, "GENERATION_INPUT_CHANGED"),
+            ({"authorizedCents": 299}, 409, "VIDEO_PRICE_CHANGED"),
+            ({"duration": 15, "resolution": "1080P", "authorizedCents": 1800}, 422, "GENERATION_COST_LIMIT"),
+            ({}, 503, "WAN_NOT_CONFIGURED"),
+        ]:
+            response = client.post(path + "/submit", json={**body, **change})
+            assert error_code(response, status) == code
+            if code == "VIDEO_PRICE_CHANGED":
+                assert response.json()["error"]["details"] == {"quotedCents": 300}
+            assert client.get(path).json()["generations"] == []
+
+
 def test_empty_config_uses_connected_text_without_prompt_fallback(live_service):
     client, _ = registered_client(live_service)
     with closing(client):

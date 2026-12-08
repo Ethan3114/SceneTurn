@@ -10,7 +10,7 @@ from app.core.config import sqlite_database_path
 from app.core.errors import AppError
 from app.models import Project
 from app.services.cloudbase_text import _compose
-from app.services.generation import _canvas_composition_snapshot, image_prompt_applied_context
+from app.services.generation import _canvas_composition_snapshot, media_prompt_applied_context
 from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input
 from app.services.prompts.realistic_skin import skin_reference
 from app.services.prompts.text import VIDEO_PROMPT_VERSION, text_prompt_version
@@ -37,6 +37,32 @@ def test_inline_image_rewrite_freezes_reference_order_without_a_text_output():
     assert composition["inlineImageRewrite"] == {"imagePromptReferences": ["character", "beach"],
                                                 "imagePromptAppliedContext": {"texts": {}, "filmGuidance": {}}}
     assert composition["imagePromptKind"] == "shotImage"
+
+
+@pytest.mark.parametrize("kind", ["config", "video"])
+def test_inline_video_rewrite_resolves_mentions_and_preserves_connected_text_once(kind):
+    prompt = "根据@[node:script]跟拍人物。"
+    source = node("clip", kind, "站台", generationMode="video", dramaTask="clip", composerContent=prompt,
+                  filmGuidance={"lens": "35mm"})
+    script = node("script", "text", "人物动作", content="两人走向站台。")
+    canvas = {"nodes": [source, script], "connections": [connection("script", "clip")]}
+    context = {"canvas": canvas, "videoResources": {}, "historicalSources": {}}
+    request = {"task": "video_prompt", "sourceNodeId": "clip", "outputNodeId": "clip", "prompt": prompt,
+               "videoPromptInputs": {"videoInputMode": "text"}}
+    _, _, composition = _compose(context, request, requested_task="video_prompt")
+    freeze_prompt_review(request, source, composition)
+    assert "outputNodeId" not in composition and "@[node:" not in composition["prompt"]
+    assert composition["prompt"].count("两人走向站台。") == 1
+    source["metadata"].update(**composition["inlineVideoRewrite"], composerContent="35mm 跟拍两人走向站台。")
+    current = source["metadata"]["composerContent"]
+
+    def compose():
+        return _canvas_composition_snapshot(canvas, "clip", current, None, ready_videos={}, historical_sources={},
+            include_connected_text=True, ignore_unassigned_media=True, canvas_video_composer=True)[2]
+
+    assert compose()["prompt"] == current
+    script["metadata"]["content"] = "两人回头。"
+    assert compose()["prompt"] == current + "\n\n【文本1】\n两人回头。"
 
 
 @pytest.mark.parametrize("kind,marker,script_rows", [
@@ -82,7 +108,7 @@ def test_adopted_image_prompt_keeps_explicit_reference_order_and_complete_body()
     draft = compose("draft", "text")
     text = "人物面向海面，35mm 平视取景。"
     source["metadata"].update(composerContent=text, imagePromptReferences=["b", "a", "t"],
-        imagePromptAppliedContext=image_prompt_applied_context(draft["inputs"], source["metadata"]))
+        imagePromptAppliedContext=media_prompt_applied_context(draft["inputs"], source["metadata"]))
     for output, kind in (("draft", "text"), ("result", "image")):
         composition = compose(output, kind)
         assert composition["prompt"] == text
@@ -116,7 +142,7 @@ def test_adopted_image_group_uses_current_children_and_keeps_their_asset_binding
         ready_videos={}, historical_sources={}, generation_mode="image", output_type="image")
     assert [item["nodeId"] for item in result["inputs"]] == ["a", "b"]
     assert result["inputs"][0]["storageKey"] == "portrait" and result["inputs"][0]["url"] == "/api/v1/assets/portrait/content"
-    source["metadata"]["imagePromptAppliedContext"] = image_prompt_applied_context(result["inputs"], source["metadata"])
+    source["metadata"]["imagePromptAppliedContext"] = media_prompt_applied_context(result["inputs"], source["metadata"])
     data["nodes"][3]["metadata"]["content"] = "/api/v1/assets/portrait/content?version=2"
     _, _, updated = _canvas_composition_snapshot(data, "still", "人物沿岸行走", "result",
         ready_videos={}, historical_sources={}, generation_mode="image", output_type="image")

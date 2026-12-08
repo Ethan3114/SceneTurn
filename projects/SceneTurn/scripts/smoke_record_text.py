@@ -330,7 +330,8 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
             target = next(node for node in written_canvas["nodes"] if node["id"] == job.output_node_id)
             metadata = target.get("metadata", {})
             if text_output_node(request) is None:
-                expected_node = {**source, "metadata": {**source.get("metadata", {}), **job.input_json["inlineImageRewrite"],
+                rewrite_key = "inlineVideoRewrite" if job.task == "video_prompt" else "inlineImageRewrite"
+                expected_node = {**source, "metadata": {**source.get("metadata", {}), **job.input_json[rewrite_key],
                     "composerContent": job.output_text}}
                 expected_nodes = [expected_node if item["id"] == job.source_node_id else item for item in frozen_canvas["nodes"]]
                 if written_canvas != {**frozen_canvas, "nodes": expected_nodes}:

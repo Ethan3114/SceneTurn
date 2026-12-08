@@ -2,13 +2,13 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, get_db
 from app.core.config import get_settings
 from app.core.errors import AppError
-from app.models import Generation, User
+from app.models import Asset, Generation, User
 from app.schemas import ProjectEnvelope, WireModel
 from app.services.canvas_delivery import public_project_envelope
 from app.services.cloudbase_database import gateway_enabled
@@ -22,9 +22,7 @@ from app.services.wan import MAX_REFERENCE_IMAGES
 router = APIRouter(tags=["generations"])
 
 
-class GenerationQuote(WireModel):
-    reviewed_prompt_task_id: str | None = Field(default=None, min_length=1, max_length=100)
-    reviewed_prompt: str | None = Field(default=None, min_length=1, max_length=20000)
+class VideoGenerationInput(WireModel):
     model_profile_id: str | None = Field(default=None, min_length=1, max_length=100)
     scene_id: str = Field(min_length=1, max_length=100)
     source_node_id: str = Field(min_length=1, max_length=100)
@@ -40,6 +38,17 @@ class GenerationQuote(WireModel):
     reference_image_node_ids: list[Annotated[str, Field(min_length=1, max_length=100)]] | None = Field(default=None, max_length=MAX_REFERENCE_IMAGES)
     video_input_mode: Literal["text", "reference", "edit", "extend"] | None = None
     operation_id: str = Field(min_length=1, max_length=100)
+
+
+class GenerationQuote(VideoGenerationInput):
+    reviewed_prompt_task_id: str | None = Field(default=None, min_length=1, max_length=100)
+    reviewed_prompt: str | None = Field(default=None, min_length=1, max_length=20000)
+
+
+class CanvasVideoSubmit(VideoGenerationInput):
+    output_node_id: str = Field(min_length=1, max_length=100)
+    expected_revision: int = Field(ge=1, strict=True)
+    authorized_cents: int = Field(ge=0, strict=True)
 
 
 class GenerationConfirm(WireModel):
@@ -86,6 +95,7 @@ class GenerationDetail(WireModel):
     confirmation_hash: str
     retry_of: str | None = None
     asset_id: str | None
+    asset_duration_ms: int | None = None
     error: GenerationError | None
     retry_count: int
     created_at: str
@@ -117,16 +127,19 @@ class GenerationList(WireModel):
     generations: list[GenerationView | MaterialGenerationView]
 
 
-def visible_generation(session, generation, material_ids=None, artifacts=None):
+def visible_generation(session, generation, material_ids=None, artifacts=None, *, asset_duration_ms=None):
     value = generation_view(generation)
     if material_ids is None:
         material_ids = material_generation_ids(session, generation.project_id, generation.owner_id)
-    if not is_material_generation(value, material_ids):
-        return value
-    request = value["input"].get("request") or {}
-    if artifacts is None and request.get("videoArtifactNodeId") and not request.get("shotSummary"):
-        artifacts = material_video_artifacts(session, generation.project_id, generation.owner_id, generation.scene_id)
-    return public_material_generation(value, artifacts)
+        if generation.asset_id:
+            asset_duration_ms = session.scalar(select(Asset.duration_ms).where(Asset.id == generation.asset_id,
+                Asset.project_id == generation.project_id, Asset.owner_id == generation.owner_id))
+    if is_material_generation(value, material_ids):
+        request = value["input"].get("request") or {}
+        if artifacts is None and request.get("videoArtifactNodeId") and not request.get("shotSummary"):
+            artifacts = material_video_artifacts(session, generation.project_id, generation.owner_id, generation.scene_id)
+        value = public_material_generation(value, artifacts)
+    return {**value, "assetDurationMs": asset_duration_ms}
 
 
 def require_video_worker():
@@ -142,6 +155,12 @@ def quote(project_id: str, body: GenerationQuote, user: User = Depends(current_u
     return {"generation": visible_generation(session, generation)}
 
 
+@router.post("/projects/{project_id}/generations/submit", response_model=GenerationResult, status_code=201)
+def submit(project_id: str, body: CanvasVideoSubmit, user: User = Depends(current_user), session: Session = Depends(get_db)):
+    generation = quote_generation(session, project_id, user.id, body.model_dump(by_alias=True), require_video_worker(), direct_canvas=True)
+    return {"generation": visible_generation(session, generation)}
+
+
 @router.post("/generations/{generation_id}/confirm", response_model=GenerationResult)
 def confirm(generation_id: str, body: GenerationConfirm, user: User = Depends(current_user), session: Session = Depends(get_db)):
     generation = confirm_generation(session, generation_id, user.id, body.confirmation_hash, body.expected_revision, require_video_worker())
@@ -151,7 +170,7 @@ def confirm(generation_id: str, body: GenerationConfirm, user: User = Depends(cu
 @router.post("/projects/{project_id}/generations/join", response_model=GenerationResult, status_code=201)
 def join(project_id: str, body: GenerationJoin, user: User = Depends(current_user), session: Session = Depends(get_db)):
     generation = create_join_generation(session, project_id, user.id, body.model_dump(by_alias=True), require_video_worker())
-    return {"generation": generation_view(generation)}
+    return {"generation": visible_generation(session, generation)}
 
 
 @router.get("/projects/{project_id}/generations", response_model=GenerationList)
@@ -160,11 +179,14 @@ def list_generations(project_id: str, user: User = Depends(current_user), sessio
     if gateway_enabled(settings):
         return {"generations": CloudBaseVideoRepository(settings).list(user.id, project_id)}
     require_project(session, project_id, user.id)
-    generations = session.scalars(select(Generation).where(Generation.project_id == project_id, Generation.owner_id == user.id).order_by(Generation.created_at.desc())).all()
+    rows = session.execute(select(Generation, Asset.duration_ms).outerjoin(Asset, and_(
+        Asset.id == Generation.asset_id, Asset.project_id == Generation.project_id, Asset.owner_id == Generation.owner_id
+    )).where(Generation.project_id == project_id, Generation.owner_id == user.id).order_by(Generation.created_at.desc())).all()
     material_ids = material_generation_ids(session, project_id, user.id)
-    requests = [generation.input_json.get("request") or {} for generation in generations]
+    requests = [generation.input_json.get("request") or {} for generation, _ in rows]
     artifacts = material_video_artifacts(session, project_id, user.id) if any(request.get("videoArtifactNodeId") and not request.get("shotSummary") for request in requests) else {}
-    return {"generations": [visible_generation(session, generation, material_ids, artifacts) for generation in generations]}
+    return {"generations": [visible_generation(session, generation, material_ids, artifacts, asset_duration_ms=duration)
+                            for generation, duration in rows]}
 
 
 @router.get("/generations/{generation_id}", response_model=GenerationResult)

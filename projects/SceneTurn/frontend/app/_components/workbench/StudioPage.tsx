@@ -22,7 +22,7 @@ import { AudioLines, ChevronLeft, ChevronRight, Copy, Film, Focus, FolderOpen, G
 import { CanvasProviders } from '@/app/_features/creation-canvas/CanvasProviders';
 import { CanvasImageTaskCard, canvasImageStatus } from '@/app/_features/creation-canvas/CanvasImageTaskCard';
 import { canvasImageSize } from '@/app/_features/creation-canvas/canvas-image-settings';
-import { canvasVideoRatio, canvasVideoReferenceImageIds, canvasVideoModeSupported, type CanvasVideoSourceMode } from '@/app/_features/creation-canvas/canvas-video-settings';
+import { canvasVideoCharge, canvasVideoRatio, canvasVideoReferenceImageIds, canvasVideoModeSupported, type CanvasVideoSourceMode } from '@/app/_features/creation-canvas/canvas-video-settings';
 import { GenerationTaskCard, VideoGenerationReview, taskLabels } from '@/app/_features/creation-canvas/GenerationTaskCard';
 import { isMediaPromptTask, mediaPromptLabel, MediaPromptReview } from '@/app/_features/creation-canvas/MediaPromptReview';
 import type { ReviewedMediaPrompt, VideoPromptInputs } from '@/app/_utils/cloudApi';
@@ -54,7 +54,7 @@ import { useThemeStore } from '@/app/_features/creation-canvas/upstream/use-them
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata, type ConnectionHandle, type Position } from '@/app/_features/creation-canvas/upstream/canvas';
 import { useProjectSessionStore } from '@/app/_features/project-session/store';
 import { useTaskPolling } from '@/app/_hooks/useTaskPolling';
-import { ApiError, acceptProjectEnvelope, adoptGeneration, applyTextGeneration, assetContentUrl, confirmGeneration, createCloudScene, createTextGeneration, getCloudCanvas, getCloudProject, getGenerations, getTextGeneration, getTextGenerations, getWanSettings, joinGeneration, operationId, quoteGeneration, resumeGeneration, saveCloudCanvas, splitCloudImage, stopTextGeneration, uploadCloudAsset, type CanvasSnapshot, type GenerationView, type ImageSplitParams, type ProjectEnvelope, type TextGenerationView } from '@/app/_utils/cloudApi';
+import { ApiError, acceptProjectEnvelope, adoptGeneration, applyTextGeneration, assetContentUrl, confirmGeneration, createCloudScene, createTextGeneration, getCloudCanvas, getCloudProject, getGenerations, getTextGeneration, getTextGenerations, getWanSettings, joinGeneration, operationId, quoteGeneration, resumeGeneration, saveCloudCanvas, splitCloudImage, stopTextGeneration, submitCanvasVideo, uploadCloudAsset, type CanvasSnapshot, type GenerationView, type ImageSplitParams, type ProjectEnvelope, type TextGenerationView } from '@/app/_utils/cloudApi';
 import { WorkspaceShell, useWorkspaceUser, errorText } from './WorkspaceShell';
 import AgentCanvasNode from './AgentCanvasNode';
 import { getProviderCatalog, type ModelProfile, type ProviderCatalog } from '@/app/_utils/providerApi';
@@ -109,6 +109,10 @@ function isVideoGenerator(node: CanvasNodeData) {
   return nodeDramaTask(node).id === 'clip' && (node.type === CanvasNodeType.Config && !node.metadata?.productionTool ||
     node.type === CanvasNodeType.Video && !node.metadata?.pendingResult && !node.metadata?.storageKey && !node.metadata?.content);
 }
+function isManualVideoGenerator(node: CanvasNodeData) {
+  return (node.type === CanvasNodeType.Config || node.type === CanvasNodeType.Video) && nodeDramaTask(node).id === 'clip'
+    && !node.metadata?.productionTool && !node.metadata?.frameSequenceId && !node.metadata?.materialVideoInput;
+}
 function referenceKinds(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[] = []): CanvasResourceKind[] {
   if (node.type === CanvasNodeType.Group) return getGroupResourceNodes(node.id, nodes, connections).flatMap((member) => referenceKinds(member, nodes));
   const kind = canvasGeneratorOutputKind(node) ?? getCanvasResourceKind(node) ?? canvasResourceKinds.find((item) => item === node.type);
@@ -151,6 +155,24 @@ const flattenNodeInputs = (inputs: NodeGenerationInput[]) => inputs.flatMap((inp
 function videoReferenceImageIds(metadata: CanvasNodeMetadata | undefined, inputs: ReturnType<typeof flattenNodeInputs>) {
   const imageNodeIds = inputs.filter((item) => item.type === 'image' && item.image?.storageKey).map((item) => item.nodeId);
   return canvasVideoReferenceImageIds(metadata, imageNodeIds);
+}
+
+function videoPromptInputs(node: CanvasNodeData, inputs: NodeGenerationInput[], profile?: ModelProfile): VideoPromptInputs {
+  const metadata = node.metadata;
+  const mode = metadata?.videoSourceMode ?? 'text';
+  if (mode === 'frames') return { firstFrameNodeId: metadata?.firstFrameNodeId, lastFrameNodeId: metadata?.lastFrameNodeId };
+  if (mode === 'text') return { videoInputMode: mode };
+  return {
+    videoInputMode: mode, referenceVideoNodeId: metadata?.referenceVideoNodeId,
+    referenceImageNodeIds: profile?.capabilities.maxReferenceImages ? videoReferenceImageIds(metadata, flattenNodeInputs(inputs)) : undefined,
+  };
+}
+
+function videoQuoteKey(node: CanvasNodeData, profile: ModelProfile | undefined, inputs: NodeGenerationInput[]) {
+  const metadata = node.metadata;
+  const reference = flattenNodeInputs(inputs).find(item => item.nodeId === metadata?.referenceVideoNodeId)?.video;
+  return JSON.stringify([profile?.id, Number(metadata?.seconds || 5), metadata?.vquality || '720P', canvasVideoRatio(metadata, profile),
+    videoPromptInputs(node, inputs, profile), reference?.storageKey, reference?.durationMs]);
 }
 
 function generationInputProblem(node: CanvasNodeData, nodes: CanvasNodeData[], connections: CanvasConnection[], profile?: ModelProfile) {
@@ -215,11 +237,13 @@ function placeResult(source: CanvasNodeData, nodes: CanvasNodeData[], type: Canv
   }
   return output;
 }
-function projectCanvasNode(node: CanvasNodeData, tasks: GenerationView[]): CanvasNodeData {
+function projectCanvasNode(node: CanvasNodeData, tasks: GenerationView[], videoDurations: ReadonlyMap<string, number>): CanvasNodeData {
   const task = tasks.find((item) => item.outputNodeId === node.id || (!item.outputNodeId && item.sourceNodeId === node.id && node.type === CanvasNodeType.Video));
-  const media = node.metadata?.storageKey && node.type !== CanvasNodeType.Text ? { content: assetContentUrl(node.metadata.storageKey) } : {};
+  const stored = node.metadata?.storageKey;
+  const durationMs = node.type === CanvasNodeType.Video && stored ? videoDurations.get(stored) : undefined;
+  const media = stored && node.type !== CanvasNodeType.Text ? { content: assetContentUrl(stored), ...(durationMs ? { durationMs } : {}) } : {};
   if (!task || node.type !== CanvasNodeType.Video) return Object.keys(media).length ? { ...node, metadata: { ...node.metadata, ...media } } : node;
-  if (task.status === 'ready' && task.assetId) return { ...node, metadata: { ...node.metadata, content: assetContentUrl(task.assetId), storageKey: task.assetId, videoTaskId: task.id, status: 'success', pendingResult: false } };
+  if (task.status === 'ready' && task.assetId) return { ...node, metadata: { ...node.metadata, content: assetContentUrl(task.assetId), storageKey: task.assetId, durationMs: task.assetDurationMs ?? videoDurations.get(task.assetId) ?? node.metadata?.durationMs, videoTaskId: task.id, status: 'success', pendingResult: false } };
   if (['failed', 'query_interrupted', 'submission_unknown'].includes(task.status)) {
     const problem = typeof task.error === 'string' ? task.error : task.error?.message;
     return { ...node, metadata: { ...node.metadata, ...media, status: 'error', errorDetails: `${taskLabels[task.status]}${problem ? `：${problem}` : ''}` } };
@@ -237,7 +261,7 @@ function canResumeVideo(task: GenerationView) {
 
 const activeVideoStatuses = new Set(['queued', 'submitting', 'processing', 'downloading']);
 const activeTextStatuses = new Set(['queued', 'starting', 'submitting', 'running']);
-const isInlineImageRewrite = (job: TextGenerationView) => job.task === 'image_prompt' && job.sourceNodeId === job.outputNodeId;
+const isInlineMediaRewrite = (job: TextGenerationView) => isMediaPromptTask(job) && job.sourceNodeId === job.outputNodeId;
 const activeImageStatuses = new Set(['queued', 'claimed', 'submitting', 'response_saved']);
 type GenerationKind = 'video' | 'text' | 'image';
 
@@ -275,11 +299,14 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   const [textTasks, setTextTasks] = useState<TextGenerationView[]>([]);
   const [imageTasks, setImageTasks] = useState<CanvasImageJob[]>([]);
   const [loadedImageJobsProject, setLoadedImageJobsProject] = useState('');
+  const [loadedVideoJobsProject, setLoadedVideoJobsProject] = useState('');
   const [loadedTextJobsProject, setLoadedTextJobsProject] = useState('');
   const taskRefresh = useRef<Record<GenerationKind, () => Promise<void>> | null>(null);
   const syncedTextRevisions = useRef(new Set<string>());
   const syncedImages = useRef(new Set<string>());
   const [model, setModel] = useState('');
+  const [wanRates, setWanRates] = useState<Record<string, number>>();
+  const [updatedVideoQuotes, setUpdatedVideoQuotes] = useState<Record<string, { key: string; cents: number }>>({});
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalog | null>(null);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -536,7 +563,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     if (!user || !projectId) return;
     let active = true;
     getCloudProject(projectId).then((value) => { if (active) { acceptEnvelope(value); setSceneId((current) => current || value.project.graphData.nodes.find((node) => node.type === 'scene')?.id || ''); } }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
-    getWanSettings().then((value) => { if (active) setModel(value.model); }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
+    getWanSettings().then((value) => { if (active) { setModel(value.model); setWanRates(value.prices); } }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
     getProviderCatalog(projectId).then((value) => { if (active) setProviderCatalog(value); }).catch((problem: unknown) => { if (active) setError(errorText(problem)); });
     return () => { active = false; };
   }, [user, projectId, acceptEnvelope]);
@@ -575,7 +602,10 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     };
     const video = refresh('video', async (isCurrent) => {
       const { generations } = await getGenerations(projectId);
-      if (isCurrent()) setTasks([...generations].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+      if (isCurrent()) {
+        setTasks([...generations].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+        setLoadedVideoJobsProject(projectId);
+      }
     });
     const text = refresh('text', async (isCurrent) => {
       const result = await getTextGenerations(projectId);
@@ -587,7 +617,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       const next = await getCloudProject(projectId);
       if (!isCurrent() || !mergeServerCanvas(next, sceneId)) return;
       if (dirtyRef.current) {
-        const preservedDraft = applied.some(task => isInlineImageRewrite(task) && canvasRef.current.nodes.some(node =>
+        const preservedDraft = applied.some(task => isInlineMediaRewrite(task) && canvasRef.current.nodes.some(node =>
           node.id === task.sourceNodeId && rawPrompt(node) !== task.outputText));
         setMessage(preservedDraft ? '改写期间输入或参考素材已更改，已保留当前草稿。' : '文字结果与服务端版本已同步，本地编辑和视口调整继续保留，可继续保存画布。');
       }
@@ -794,7 +824,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   }
   async function draftVideoPrompt(source: CanvasNodeData, settings: Partial<CanvasNodeMetadata>, videoPromptInputs: VideoPromptInputs) {
     const task = 'video_prompt';
-    const pending = textTasks.find((job) => job.sceneId === sceneId && job.sourceNodeId === source.id && job.task === task && activeTextStatuses.has(job.status));
+    const pending = textTasks.find((job) => job.sceneId === sceneId && job.sourceNodeId === source.id && job.task === task && !isInlineMediaRewrite(job) && activeTextStatuses.has(job.status));
     if (pending) { setPromptReviewId(pending.id); return; }
     const writer = getSelectedModel(source, 'text');
     if (!writer?.available) throw new Error(`请在模型设置中连接用于撰写提示词的文字模型。${writer?.unavailableReason ?? ''}`);
@@ -828,22 +858,26 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     setPromptReviewId(textGeneration.id);
     focusNode(source.id);
   }
-  async function rewriteImagePrompt(source: CanvasNodeData) {
+  async function rewriteMediaPrompt(source: CanvasNodeData) {
     await perform(async () => {
       if (canvasPurpose(source, canvasRef.current.nodes)?.value === '') throw new Error('请先选择用途。');
       const writer = getSelectedModel(source, 'text');
       if (!writer?.available) throw new Error(`请在模型设置中连接用于撰写提示词的文字模型。${writer?.unavailableReason ?? ''}`);
       const current = envelopeRef.current;
       if (!current) throw new Error('请先读取当前项目。');
+      const video = nodeDramaTask(source).id === 'clip';
+      const inputs = video ? buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections) : [];
       const expectedRevision = dirtyRef.current ? await saveCanvas() : current.revision;
       const { textGeneration } = await createTextGeneration(projectId, {
-        sceneId, sourceNodeId: source.id, outputNodeId: source.id, task: 'image_prompt', prompt: rawPrompt(source),
+        sceneId, sourceNodeId: source.id, outputNodeId: source.id, task: video ? 'video_prompt' : 'image_prompt', prompt: rawPrompt(source),
+        videoPromptInputs: video ? videoPromptInputs(source, inputs, getSelectedModel(source, 'video')) : undefined,
         expectedRevision, operationId: operationId(), modelProfileId: writer.id,
       });
       setTextTasks(current => [textGeneration, ...current.filter(job => job.id !== textGeneration.id)]);
     }, 'text');
   }
-  async function requestQuote(sourceNodeId: string, reviewed?: ReviewedMediaPrompt) {
+  async function requestVideo(sourceNodeId: string, options: { reviewed?: ReviewedMediaPrompt; authorizedCents?: number } = {}) {
+    const { reviewed, authorizedCents } = options;
     await perform(async () => {
       const source = canvasRef.current.nodes.find((node) => node.id === sourceNodeId);
       if (!source || ![CanvasNodeType.Text, CanvasNodeType.Video, CanvasNodeType.Config].includes(source.type as CanvasNodeType)) throw new Error('请选择文字、视频或生成节点。');
@@ -854,40 +888,65 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       const metadata = source.metadata;
       const prompt = rawPrompt(source), duration = Number(metadata?.seconds || 5), resolution = metadata?.vquality || '720P';
       const ratio = canvasVideoRatio(metadata, selectedModel);
-      const mode = metadata?.videoSourceMode ?? 'text';
       if (selectedModel && selectedModel.id !== 'wan-3-0' && !selectedModel.available) throw new Error(selectedModel.unavailableReason || '所选视频模型尚未准备');
       const limits = selectedModel?.capabilities;
       if ((limits?.resolutions && !limits.resolutions.includes(resolution)) || duration < (limits?.minDuration ?? 0) || duration > (limits?.maxDuration ?? Infinity)) {
         throw new Error('请为所选模型调整清晰度和时长');
       }
-      const mediaOptions: VideoPromptInputs = mode === 'frames' ? { firstFrameNodeId: metadata?.firstFrameNodeId, lastFrameNodeId: metadata?.lastFrameNodeId }
-        : mode === 'text' ? { videoInputMode: mode } : {
-          referenceVideoNodeId: metadata?.referenceVideoNodeId,
-          referenceImageNodeIds: limits?.maxReferenceImages ? videoReferenceImageIds(metadata, flattenNodeInputs(buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections))) : undefined,
-          videoInputMode: mode,
-        };
+      const inputs = buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections);
+      const mediaOptions = videoPromptInputs(source, inputs, selectedModel);
       const settings = { seconds: String(duration), vquality: resolution, videoRatio: ratio };
-      if (!reviewed) { await draftVideoPrompt(source, settings, mediaOptions); return; }
+      if (!reviewed && authorizedCents === undefined) { await draftVideoPrompt(source, settings, mediaOptions); return; }
       const output = nextOutput(source, CanvasNodeType.Video);
+      const existingOutput = canvasRef.current.nodes.find(node => node.id === output.id);
       output.title = '视频结果'; output.metadata = { ...output.metadata, pendingResult: true };
       prepareOutput(source, output, settings);
-      await saveCanvas();
       const scene = envelopeRef.current?.project.graphData.nodes.find((node) => node.id === sceneId);
       const clipIds = new Set(scene?.data.timeline?.tracks.flatMap((track) => track.clips.map((clip) => clip.id)));
       const boundClip = tasks.find((task) => task.sceneId === sceneId && task.sourceNodeId === sourceNodeId && clipIds.has(task.clipId));
-      const { generation } = await quoteGeneration(projectId, { sceneId, sourceNodeId, outputNodeId: output.id, clipId: boundClip?.clipId, prompt, ...reviewed, duration, resolution, ratio, ...mediaOptions, modelProfileId: selectedModel?.id, operationId: operationId() });
-      selectNode(sourceNodeId);
+      const input = { sceneId, sourceNodeId, outputNodeId: output.id, clipId: boundClip?.clipId, prompt, duration, resolution, ratio, ...mediaOptions, modelProfileId: selectedModel?.id, operationId: output.id };
+      let generation: GenerationView;
+      try {
+        const expectedRevision = await saveCanvas();
+        const response = authorizedCents !== undefined
+          ? await submitCanvasVideo(projectId, { ...input, expectedRevision, authorizedCents })
+          : await quoteGeneration(projectId, { ...input, ...reviewed });
+        generation = response.generation;
+      } catch (problem) {
+        const jobs = await getGenerations(projectId);
+        const saved = jobs.generations.find(task => task.sceneId === sceneId && task.sourceNodeId === source.id && task.outputNodeId === output.id);
+        if (!saved) {
+          if (canvasRef.current.sceneId === sceneId && problem instanceof ApiError && problem.status >= 400 && problem.status < 500) {
+            changeCanvas(current => ({
+              ...current, nodes: current.nodes.flatMap(node => node.id === output.id ? existingOutput ? [existingOutput] : [] : [node]).map(node =>
+                node.id === source.id && node.metadata?.outputNodeId === output.id
+                  ? { ...node, metadata: { ...node.metadata, outputNodeId: source.metadata?.outputNodeId } } : node),
+              connections: existingOutput ? current.connections : current.connections.filter(edge => edge.fromNodeId !== output.id && edge.toNodeId !== output.id),
+            }));
+            await saveCanvas();
+            if (problem.code === 'VIDEO_PRICE_CHANGED') {
+              const cents = problem.details?.quotedCents;
+              if (typeof cents === 'number' && Number.isSafeInteger(cents) && cents >= 0) {
+                setUpdatedVideoQuotes(current => ({ ...current, [source.id]: { key: videoQuoteKey(source, selectedModel, inputs), cents } }));
+              }
+            }
+          }
+          throw problem;
+        }
+        generation = saved;
+      }
       setTasks((current) => [generation, ...current.filter((item) => item.id !== generation.id)]);
       focusNode(sourceNodeId);
       setPromptReviewId(null);
-      setReviewTaskId(generation.id);
-    }, reviewed ? 'video' : 'text');
+      if (authorizedCents === undefined) setReviewTaskId(generation.id);
+      else setMessage('视频生成已提交。');
+    }, reviewed || authorizedCents !== undefined ? 'video' : 'text');
   }
   async function generateFromConfig(sourceNodeId: string, translate = false, reviewed?: ReviewedMediaPrompt, imageAuthorization?: CanvasImageAuthorization) {
     const source = canvasRef.current.nodes.find((node) => node.id === sourceNodeId);
     if (!source || (source.type !== CanvasNodeType.Config && !(source.type === CanvasNodeType.Text && source.metadata?.generationMode === 'text'))) return;
     const kind = nodeDramaTask(source);
-    if (kind.id === 'clip') { await requestQuote(source.id, reviewed); return; }
+    if (kind.id === 'clip') { await requestVideo(source.id, { reviewed }); return; }
     await perform(async () => {
       if (canvasPurpose(source, canvasRef.current.nodes)?.value === '') throw new Error('请先选择用途。');
       const selectedModel = getSelectedModel(source, kind.kind);
@@ -1096,8 +1155,12 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   const generationReceipts = [...sceneTasks.filter(task => !task.material), ...sceneImageTasks, ...sceneTextTasks.filter(task => !isMediaPromptTask(task))];
   const readyOwners = new Map(generationReceipts.filter(receipt => receipt.status === 'ready' && receipt.outputNodeId)
     .map(receipt => [receipt.outputNodeId, receipt.sourceNodeId]));
+  const videoDurations = useMemo(() => new Map((envelope?.project.assets ?? []).flatMap(asset => {
+    const seconds = Number(asset.metadata?.duration);
+    return asset.type === 'video' && Number.isFinite(seconds) && seconds > 0 ? [[asset.id, Math.round(seconds * 1000)] as const] : [];
+  })), [envelope?.project.assets]);
   const displayNodes = canvas.nodes.filter((node) => node.metadata?.agentWorkspace !== 'project').map((node) => {
-    const projected = projectCanvasNode(node, sceneTasks);
+    const projected = projectCanvasNode(node, sceneTasks, videoDurations);
     const owner = readyOwners.get(node.id);
     const result = owner && owner !== node.id && !projected.metadata?.inlineResultOf && !projected.metadata?.outputNodeId
       ? { ...projected, metadata: { ...projected.metadata, inlineResultOf: owner } } : projected;
@@ -1316,7 +1379,15 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       if (nextNodes.some((node, index) => node !== currentNodes[index])) changeCanvas(value => ({ ...value, nodes: nextNodes }));
     };
   }
-  const regenerate = (id: string) => { const source = canvasRef.current.nodes.find((node) => node.id === id); if (source?.type === CanvasNodeType.Config) void generateFromConfig(id); else void requestQuote(id); };
+  const regenerate = (id: string) => {
+    const source = canvasRef.current.nodes.find(node => node.id === id);
+    if (source && isManualVideoGenerator(source)) {
+      setReviewTaskId(null);
+      focusNode(id);
+      setMessage('核对当前视频提示词和费用后，点击箭头生成。');
+    } else if (source?.type === CanvasNodeType.Config) void generateFromConfig(id);
+    else void requestVideo(id);
+  };
   const retryNode = (node: CanvasNodeData) => { const task = sceneTasks.find((item) => item.outputNodeId === node.id || item.sourceNodeId === node.id); if (task && canResumeVideo(task)) void resume(task); else if (task?.status === 'failed' && !task.material) regenerate(task.sourceNodeId); else if (!task && (node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Text)) createConfigForNode(node); };
   const renderNodePanel = (node: CanvasNodeData) => {
     if (node.metadata?.publicMaterialRole) return <p>在“问问 AI”中选择成果并提出修改。</p>;
@@ -1325,7 +1396,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     const cutPanel = node.metadata?.productionTool==='audio-edit' || node.type===CanvasNodeType.Config && node.metadata?.dramaTask==='join';
     const nodeTasks = sceneTasks.filter((task) => !task.material && (task.sourceNodeId === node.id || task.outputNodeId === node.id));
     const nodeTextTasks = sceneTextTasks.filter(task => (task.sourceNodeId === node.id || task.outputNodeId === node.id)
-      && (task.task !== 'image_prompt' || task.outputNodeId === node.id && !isInlineImageRewrite(task)));
+      && !isInlineMediaRewrite(task) && (task.task !== 'image_prompt' || task.outputNodeId === node.id));
     const nodeImageTasks = sceneImageTasks.filter((task) => task.sourceNodeId === node.id || task.outputNodeId === node.id);
     return <div data-canvas-no-zoom onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
       {cutPanel ? <div className="prod-panel prod-cut-panel"><button onClick={()=>setReferencePickerId(node.id)}>参考</button><textarea aria-label="剪辑说明" placeholder="描述想剪成什么效果" value={node.metadata?.composerContent || ''} onChange={e=>changeMetadata(node.id,{composerContent:e.target.value})}/><button onClick={()=>setProductionEditorId(node.id)}>{node.metadata?.productionTool==='audio-edit'?'编辑音频':'素材混剪'}</button></div> : (node.type === CanvasNodeType.Config || node.type === CanvasNodeType.Text && node.metadata?.generationMode === 'text' && !node.metadata?.scriptRows || node.type === CanvasNodeType.Video && !node.metadata?.pendingResult && !nodeTasks.some((task) => task.outputNodeId === node.id)) && renderConfigPanel(node)}
@@ -1468,9 +1539,12 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
         onLibrary={(assets) => void addScriptInputs(node, assets.map((asset) => applyNodeAsset(makeNode('image', { x: 0, y: 0 }), asset)))}
         onGenerate={(translate) => { void generateFromConfig(node.id, translate); }} />;
     }
-    const rewriteInputProblem = kind === 'image' && loadedTextJobsProject !== projectId ? '正在读取文字任务' :
-      kind === 'image' && inputProblem ? generationInputProblem(node, displayNodes, canvas.connections) : '';
-    const rewrite = sceneTextTasks.find(task => task.sourceNodeId === node.id && isInlineImageRewrite(task));
+    const video = isManualVideoGenerator(node);
+    const writer = getSelectedModel(node, 'text');
+    const rewriteInputProblem = loadedTextJobsProject !== projectId ? '正在读取文字任务' :
+      !writer?.available ? writer?.unavailableReason || '请先连接文字模型。' :
+      kind === 'image' ? generationInputProblem(node, displayNodes, canvas.connections) : inputProblem;
+    const rewrite = sceneTextTasks.find(task => task.sourceNodeId === node.id && isInlineMediaRewrite(task));
     const rewriting = Boolean(rewrite && (activeTextStatuses.has(rewrite.status) || (rewrite.appliedRevision ?? 0) > (envelope?.revision ?? 0)));
     const rewriteStatus = rewriting ? '正在改写提示词…' : rewrite?.status === 'conflict' ? '输入已变更，已保留当前内容。'
       : rewrite?.error ? (typeof rewrite.error === 'string' ? rewrite.error : rewrite.error.message) : undefined;
@@ -1479,10 +1553,23 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     const imageSubmissionPending = loadedImageJobsProject !== projectId || loadedTextJobsProject !== projectId || sceneImageTasks.some(task =>
       task.sourceNodeId === node.id && task.outputNodeId === node.metadata?.outputNodeId &&
       (activeImageStatuses.has(task.status) || task.status === 'waiting_connection'));
-    const imageBaseMicros = selectedProfile && providerCatalog?.connections.find(connection => connection.providerId === selectedProfile.providerId)?.prices[selectedProfile.id]?.microsPerImage;
+    const videoSubmissionPending = loadedVideoJobsProject !== projectId || loadedTextJobsProject !== projectId || sceneTasks.some(task =>
+      task.sourceNodeId === node.id && (activeVideoStatuses.has(task.status) || task.status === 'submission_unknown' || task.status === 'query_interrupted'));
+    const price = selectedProfile && providerCatalog?.connections.find(connection => connection.providerId === selectedProfile.providerId)?.prices[selectedProfile.id];
+    const videoCharge = video ? canvasVideoCharge(selectedProfile, selectedProfile?.id === 'wan-3-0' ? wanRates : price?.centsPerSecond, node.metadata, inputs) : undefined;
+    const updated = updatedVideoQuotes[node.id];
+    if (videoCharge?.maxChargeCents !== undefined && updated?.key === videoQuoteKey(node, selectedProfile, inputs)) {
+      videoCharge.maxChargeCents = updated.cents;
+      videoCharge.label = `本次费用上限 ¥${(updated.cents / 100).toFixed(2)}`;
+    }
     return <CanvasConfigNodePanel ownerId={user!.id} onChooseMediaReference={chooseMediaReference} node={node} nodes={displayNodes} connections={canvas.connections} connectedNodes={connectedNodes} inputs={inputs} model={selectedProfile?.label ?? model} models={providerCatalog?.models.filter((item) => item.kind === kind) ?? []} selectedProfile={selectedProfile} defaultProfile={defaultProfile} textServiceLabel={textServiceLabel} textConnected={textConnected} busy={busy || loadingCanvas} canGenerate={!inputProblem} inputProblem={inputProblem} joinDuration={{ count: joinedVideos.length, seconds: unknown ? null : joinedSeconds, estimated }} onConfigChange={changeMetadata}
-      purpose={purpose} rewriteInputProblem={rewriteInputProblem} rewriting={rewriting} rewriteStatus={rewriteStatus} rewriteControl={rewriteControl} imageSubmissionPending={imageSubmissionPending} imageBaseMicros={imageBaseMicros} onRewriteImagePrompt={() => { void rewriteImagePrompt(node); }}
-      onGenerate={(id, authorization) => { if (node.type === CanvasNodeType.Video) void requestQuote(id); else void generateFromConfig(id, false, undefined, authorization); }} onDisconnectReference={disconnectReference} onStartReferenceSelection={setReferencePickerId} />;
+      purpose={purpose} rewriteInputProblem={rewriteInputProblem} rewriting={rewriting} rewriteStatus={rewriteStatus} rewriteControl={rewriteControl} imageSubmissionPending={imageSubmissionPending} videoSubmissionPending={videoSubmissionPending} imageBaseMicros={price?.microsPerImage} videoCharge={videoCharge} onRewritePrompt={() => { void rewriteMediaPrompt(node); }}
+      onGenerate={(id, authorization, authorizedCents) => {
+        if (video) {
+          if (authorizedCents !== undefined) void requestVideo(id, { authorizedCents });
+        } else if (node.type === CanvasNodeType.Video) void requestVideo(id);
+        else void generateFromConfig(id, false, undefined, authorization);
+      }} onDisconnectReference={disconnectReference} onStartReferenceSelection={setReferencePickerId} />;
   }
   function renderGeneratorCard(node: CanvasNodeData) {
     if (node.metadata?.productionTool==='director') return <div className="fmv-libtv-generator-card prod-entry" data-canvas-no-zoom><Boxes size={32} strokeWidth={1.25}/><span>在3D空间中搭建场景并进行多视角截图</span><button type="button" onClick={()=>setProductionEditorId(node.id)}>打开导演台</button></div>;
@@ -1923,7 +2010,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
           setError('来源节点或生成类型已变化，请在当前生成节点重新撰写提示词。'); return;
         }
         const reviewed = { reviewedPromptTaskId: promptReview.id, reviewedPrompt: promptContent };
-        if (promptReview.task === 'video_prompt') void requestQuote(source.id, reviewed);
+        if (promptReview.task === 'video_prompt') void requestVideo(source.id, { reviewed });
         else void generateFromConfig(source.id, false, reviewed);
       }}
     />}
@@ -1934,6 +2021,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       busy={busy || loadingCanvas}
       error={error}
       sourceAvailable={canvas.nodes.some((item) => item.id === reviewTask.sourceNodeId)}
+      revisingInNode={canvas.nodes.some(item => item.id === reviewTask.sourceNodeId && isManualVideoGenerator(item))}
       onRequote={regenerate}
       onConfirm={(value) => { void confirm(value); }}
       onClose={() => { setReviewTaskId(null); setError(''); }}

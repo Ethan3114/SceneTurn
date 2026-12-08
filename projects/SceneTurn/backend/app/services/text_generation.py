@@ -35,7 +35,7 @@ def text_view(job: TextGeneration) -> dict:
     return {
         "id": job.id, "projectId": job.project_id, "sceneId": job.scene_id, "sourceNodeId": job.source_node_id,
         "outputNodeId": job.output_node_id, "task": job.task, "projectRevision": job.project_revision,
-        "status": job.status, "input": job.input_json, "result": job.result_json, "outputText": job.output_text,
+        "status": job.status, "input": inputs, "result": job.result_json, "outputText": job.output_text,
         "partialText": job.partial_text, "provider": job.provider, "model": job.model,
         "remoteRequestId": job.remote_request_id, "inputTokens": job.input_tokens, "outputTokens": job.output_tokens,
         "totalTokens": job.total_tokens, "cacheHitTokens": usage.get("prompt_cache_hit_tokens", 0),
@@ -138,11 +138,11 @@ def create_text_job(session: Session, project_id: str, user: User, payload: dict
     output_id = text_output_node(payload)
     if output_id is None and session.scalar(select(TextGeneration.id).where(
         TextGeneration.project_id == project.id, TextGeneration.scene_id == payload["sceneId"],
-        TextGeneration.owner_id == user.id, TextGeneration.task == "image_prompt",
+        TextGeneration.owner_id == user.id, TextGeneration.task == payload["task"],
         TextGeneration.source_node_id == payload["sourceNodeId"], TextGeneration.output_node_id == payload["sourceNodeId"],
         TextGeneration.status.in_(("queued", "submitting", "running")),
     ).limit(1)):
-        raise AppError(409, "IMAGE_PROMPT_REWRITE_ACTIVE", "当前节点正在改写提示词")
+        raise AppError(409, f"{payload['task'].upper()}_REWRITE_ACTIVE", "当前节点正在改写提示词")
     model_id = payload.get("modelProfileId") or project_defaults(project)["text"]
     qwen = profile(model_id, "text")["providerId"] == "aliyun-qwen"
     source, source_digest, composition = _canvas_composition(session, project, payload["sceneId"], payload["sourceNodeId"], payload["prompt"],
@@ -191,10 +191,11 @@ def _apply_output(session: Session, job: TextGeneration, project: Project) -> No
         raise AppError(409, "TEXT_OUTPUT_MISSING", "原剧情画布已移除，文本结果继续保存在任务记录中")
     data = copy.deepcopy(canvas.data_json)
     target = next((node for node in data["nodes"] if node["id"] == job.output_node_id), None)
-    rewrite = job.input_json.get("inlineImageRewrite")
+    rewrite = job.input_json.get("inlineImageRewrite", job.input_json.get("inlineVideoRewrite"))
     if rewrite is not None:
-        if target is None or target["type"] != "config" or project.revision != job.project_revision:
-            raise AppError(409, "IMAGE_PROMPT_INPUT_CHANGED", "改写期间画布已有新的编辑，请使用当前输入重新改写")
+        allowed_types = {"config", "video"} if job.task == "video_prompt" else {"config"}
+        if target is None or target["type"] not in allowed_types or project.revision != job.project_revision:
+            raise AppError(409, f"{job.task.upper()}_INPUT_CHANGED", "改写期间画布已有新的编辑，请使用当前输入重新改写")
         target["metadata"] = {**target.get("metadata", {}), **rewrite, "composerContent": job.output_text}
     else:
         if target is None or target["type"] != "text" or target["id"] == job.source_node_id:

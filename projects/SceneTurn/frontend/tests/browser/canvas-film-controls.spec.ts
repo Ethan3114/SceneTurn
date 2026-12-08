@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import path from 'node:path';
-import { addCanvasNode, createProjectFromList, enterManualStudio } from './manual-studio';
+import { addCanvasNode, createHistoricalQuote, createProjectFromList, enterManualStudio } from './manual-studio';
 
 test.use({ viewport: { width: 1600, height: 1100 } });
 
@@ -65,7 +65,8 @@ test('首尾帧预设、影视指导和节点声音进入实际视频核对记�
   await config.getByTestId('canvas-node-title').click();
   await expect(config.getByRole('button', { name:'配色', exact:true })).toHaveText('月光蓝色调');
   await expect(config.getByRole('button', { name:'生成声音' })).toHaveAttribute('aria-pressed', 'false');
-  await config.getByTestId('generation-quote').click();
+  await expect(config.getByTestId('generation-quote')).toBeDisabled();
+  await createHistoricalQuote(page, projectId!, id!);
   await expect.poll(async () => (await (await page.request.get('/api/v1/projects/' + projectId + '/generations')).json()).generations.length).toBe(1);
   const { generations } = await (await page.request.get('/api/v1/projects/' + projectId + '/generations')).json();
   expect(generations[0]).toMatchObject({ status:'awaiting_confirmation', remoteTaskId:null, reservedCents:0, input:{ audio:false } });

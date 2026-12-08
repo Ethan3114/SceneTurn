@@ -1,7 +1,30 @@
 import type { ModelProfile } from '@/app/_utils/providerApi';
 import type { CanvasNodeMetadata } from './upstream/canvas';
+import type { NodeGenerationInput } from './upstream/canvas-node-generation';
 
 export type CanvasVideoSourceMode = NonNullable<CanvasNodeMetadata['videoSourceMode']>;
+export type CanvasVideoCharge = { label: string; maxChargeCents?: number };
+
+export function canvasVideoCharge(profile: Pick<ModelProfile, 'available' | 'unavailableReason'> | undefined, rates: Record<string, unknown> | null | undefined,
+  metadata: CanvasNodeMetadata | undefined, inputs: NodeGenerationInput[]): CanvasVideoCharge {
+  if (!profile) return { label: '正在读取视频模型配置' };
+  if (!profile.available) return { label: profile.unavailableReason || '请在模型设置中连接视频模型' };
+  const rate = rates?.[metadata?.vquality || '720P'];
+  if (typeof rate !== 'number' || !Number.isSafeInteger(rate) || rate <= 0) return { label: '请在模型设置中核对视频价格' };
+  const seconds = Number(metadata?.seconds || 5);
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return { label: '请选择视频时长' };
+  const mode = metadata?.videoSourceMode ?? 'text';
+  let billableSeconds = seconds;
+  if (mode !== 'text' && mode !== 'frames' && metadata?.referenceVideoNodeId) {
+    const media = inputs.flatMap(input => input.type === 'group' ? input.children : [input]);
+    const reference = media.find(input => input.nodeId === metadata.referenceVideoNodeId);
+    const durationMs = reference?.video?.durationMs;
+    if (durationMs == null || !Number.isFinite(durationMs) || durationMs <= 0) return { label: '需要参考视频的时长才能计算费用' };
+    billableSeconds += Math.ceil(durationMs / 1000);
+  }
+  const maxChargeCents = billableSeconds * rate;
+  return { label: `本次费用上限 ¥${(maxChargeCents / 100).toFixed(2)}`, maxChargeCents };
+}
 
 export const videoSourceLabels = {
   text: '文生视频',

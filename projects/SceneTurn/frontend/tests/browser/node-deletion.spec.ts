@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { addCanvasNode, createProjectFromList, enterManualStudio } from './manual-studio';
+import { addCanvasNode, createHistoricalQuote, createProjectFromList, enterManualStudio } from './manual-studio';
 
 test.use({ viewport: { width: 1440, height: 1000 }, actionTimeout: 12000 });
 
@@ -112,10 +112,10 @@ test('删除原卡片会移除待确认的结果占位，任务与冻结输入�
   await addCanvasNode(page, 'video');
   const sourceId = await page.getByTestId('canvas-node').last().getAttribute('data-node-id'); if (!sourceId) throw new Error('真实来源节点没有标识');
   const source = node(page, sourceId); await source.getByTestId('generation-prompt').fill('清晨树林，阳光穿过树叶，固定镜头。');
-  const quote = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/generations/quote'));
-  await source.getByTestId('generation-quote').click(); const response = await quote; expect(response.status()).toBe(201); const task = (await response.json()).generation;
+  await save(page);
+  const task = await createHistoricalQuote(page, id, sourceId);
+  if (!task.outputNodeId) throw new Error('已保存的报价缺少结果节点。');
   expect(task.status).toBe('awaiting_confirmation'); expect(task.reservedCents).toBe(0); expect(task.remoteTaskId).toBeNull();
-  await page.getByRole('button', { name: '返回编辑' }).click();
   await expect(node(page, task.outputNodeId)).toHaveCount(0); await expect(source).toHaveCount(1);
   const projectNodes = async () => {
     const payload = await (await page.request.get(`/api/v1/projects/${id}`)).json();

@@ -82,7 +82,10 @@ async def protect_origin(request: Request, call_next):
 
 @app.exception_handler(AppError)
 async def app_error(_request: Request, error: AppError):
-    return JSONResponse(status_code=error.status, content={"error": {"code": error.code, "message": error.message}})
+    problem = {"code": error.code, "message": error.message}
+    if error.details is not None:
+        problem["details"] = error.details
+    return JSONResponse(status_code=error.status, content={"error": problem})
 
 
 @app.exception_handler(RequestValidationError)

@@ -52,6 +52,23 @@ def requested_media(request):
     return media
 
 
+def prompt_assets(media: list, inputs: list[dict]) -> list[dict]:
+    roles = {"first_frame": "首帧", "last_frame": "尾帧", "reference_image": "参考图", "reference_video": "参考视频"}
+    by_node = {item["nodeId"]: item for item in inputs}
+    assets = []
+    image_number = 0
+    for kind, node_id in media:
+        item = by_node.get(node_id)
+        expected = "video" if kind == "reference_video" else "image"
+        if item is None or item["type"] != expected or not (item.get("assetId") or item.get("storageKey")):
+            raise AppError(422, "VIDEO_MEDIA_INPUT_NOT_READY", "请选择已连接到本镜头并保存到项目中的对应参考素材")
+        if expected == "image":
+            image_number += 1
+        assets.append({"reference": "@视频1" if expected == "video" else f"@图片{image_number}",
+                       "role": roles[kind], "canvasLabel": item["label"], "title": item["title"]})
+    return assets
+
+
 def _frame_bytes(asset, settings, media_type):
     label = "参考图片" if media_type == "reference_image" else "固定帧图片"
     path = resolve_asset_path(settings, asset.relpath)

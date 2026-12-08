@@ -522,7 +522,7 @@
     flex-wrap: wrap;
     row-gap: 4px;
   }
-  .canvas-config-card[data-kind='image'] .canvas-config-footer { flex-wrap: nowrap; }
+  .canvas-config-card:is([data-kind='image'], [data-kind='video']) .canvas-config-footer { flex-wrap: nowrap; }
   .canvas-config-footer > .canvas-config-control { min-width: 0; flex-shrink: 1; }
   .canvas-config-footer .canvas-config-menu-trigger { max-width: 100%; }
   .canvas-config-menu-trigger > svg { flex: none; }

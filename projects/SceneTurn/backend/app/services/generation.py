@@ -21,6 +21,7 @@ from app.db import json_array_items, poll_worker_database
 from app.image_models import ImageJob
 from app.models import Asset, Budget, Canvas, Generation, Operation, Project, ProviderSettings, TextGeneration
 from app.services import canvas_video_inputs
+from app.services.prompt_body_validation import check_source_references
 from app.services.prompt_review import apply_reviewed_prompt
 from app.services.prompts.creative_skills import CANVAS_IMAGE_TASKS
 from app.services.media import download_video, resolve_asset_path
@@ -264,24 +265,25 @@ def _flatten_inputs(inputs: list[dict]) -> list[dict]:
     return list(resources.values())
 
 
-def image_prompt_applied_context(inputs: list[dict], metadata: dict) -> dict:
+def media_prompt_applied_context(inputs: list[dict], metadata: dict) -> dict:
     return {"texts": {item["nodeId"]: digest({"text": item["text"]}) for item in inputs if item["type"] == "text"},
             "filmGuidance": dict(metadata.get("filmGuidance") or {})}
 
 
-def _image_prompt_applied_context(metadata: dict) -> dict:
-    applied = metadata.get("imagePromptAppliedContext", {})
+def _applied_prompt_context(metadata: dict, mode: str) -> dict:
+    applied = metadata.get(f"{mode}PromptAppliedContext", {})
     if not isinstance(applied, dict) or any(not isinstance(applied.get(key, {}), dict) for key in ("texts", "filmGuidance")):
-        raise AppError(422, "CANVAS_IMAGE_CONTEXT_INVALID", "已采用的图片提示词上下文格式无效")
+        raise AppError(422, f"CANVAS_{mode.upper()}_CONTEXT_INVALID", "已采用的提示词上下文格式无效")
     return applied
 
 
 def _compose_prompt(source: dict, inputs: list[dict], raw_prompt: str, *, accept_images: bool = False, video_media: tuple = (),
         ignore_unassigned_media: bool = False, include_connected_text: bool = False,
-        image_generation: bool = False, applied_texts: dict | None = None) -> tuple[str, list[dict]]:
+        image_generation: bool = False, applied_texts: dict | None = None, canvas_video_composer: bool = False) -> tuple[str, list[dict]]:
     metadata = _node_metadata(source)
     composer = metadata.get("composerContent")
-    explicit = (source.get("type") == "config" or metadata.get("generationMode") == "text") and isinstance(composer, str) and bool(composer.strip()) and COMPOSER_REFERENCE.search(raw_prompt) is not None
+    handles_mentions = canvas_video_composer or ((source.get("type") == "config" or metadata.get("generationMode") == "text") and isinstance(composer, str))
+    explicit = handles_mentions and COMPOSER_REFERENCE.search(raw_prompt) is not None
     selected: dict[str, dict] = {}
     text_blocks: list[str] = []
     text_number = 0
@@ -389,7 +391,7 @@ def _require_composer_task(source: dict, nodes: list[dict], requested_task: str)
 
 def _canvas_composition(session: Session, project: Project, scene_id: str, source_node_id: str, raw_prompt: str, output_node_id: str | None,
         *, generation_mode: str = "video", output_type: str = "video", video_media: tuple = (), ignore_unassigned_media: bool = False,
-        include_connected_text: bool = False, text_image_input: bool = False, requested_task: str | None = None) -> tuple[dict, str, dict]:
+        include_connected_text: bool = False, text_image_input: bool = False, requested_task: str | None = None, canvas_video_composer: bool = False) -> tuple[dict, str, dict]:
     scene_node(project, scene_id)
     canvas = session.scalar(select(Canvas).where(Canvas.project_id == project.id, Canvas.scene_id == scene_id, Canvas.owner_id == project.owner_id))
     if canvas is None:
@@ -398,13 +400,14 @@ def _canvas_composition(session: Session, project: Project, scene_id: str, sourc
         ready_videos=_ready_video_resources(session, project, scene_id),
         historical_sources=_historical_result_sources(session, project, scene_id, canvas.data_json["nodes"]),
         generation_mode=generation_mode, output_type=output_type, video_media=video_media, ignore_unassigned_media=ignore_unassigned_media,
-        include_connected_text=include_connected_text, text_image_input=text_image_input, requested_task=requested_task)
+        include_connected_text=include_connected_text, text_image_input=text_image_input, requested_task=requested_task,
+        canvas_video_composer=canvas_video_composer)
 
 
 def _canvas_composition_snapshot(data: dict, source_node_id: str, raw_prompt: str, output_node_id: str | None,
         *, ready_videos: dict[str, dict], historical_sources: dict[str, str], generation_mode: str = "video", output_type: str = "video",
         video_media: tuple = (), ignore_unassigned_media: bool = False, include_connected_text: bool = False,
-        text_image_input: bool = False, requested_task: str | None = None) -> tuple[dict, str, dict]:
+        text_image_input: bool = False, requested_task: str | None = None, canvas_video_composer: bool = False) -> tuple[dict, str, dict]:
     nodes = data["nodes"]
     nodes_by_id = {node["id"]: node for node in nodes}
     source = nodes_by_id.get(source_node_id)
@@ -459,10 +462,10 @@ def _canvas_composition_snapshot(data: dict, source_node_id: str, raw_prompt: st
         inputs, input_connections = connected_inputs(source_node_id)
         config = None
         config_connection = None
-    applied = _image_prompt_applied_context(metadata) if generation_mode == "image" and source_prompt.strip() else {}
+    applied = _applied_prompt_context(metadata, generation_mode) if generation_mode in {"image", "video"} and source_prompt.strip() else {}
     prompt, used_inputs = _compose_prompt(source, inputs, source_prompt, accept_images=generation_mode == "image" or text_image_input,
         video_media=video_media, ignore_unassigned_media=ignore_unassigned_media, include_connected_text=include_connected_text,
-        image_generation=generation_mode == "image", applied_texts=applied.get("texts"))
+        image_generation=generation_mode == "image", applied_texts=applied.get("texts"), canvas_video_composer=canvas_video_composer)
     if generation_mode in {"image", "video"} and metadata.get("filmGuidance"):
         labels = {"style": "风格", "palette": "配色", "composition": "构图", "rhythm": "节奏", "camera": "相机", "lens": "镜头", "focal": "焦距", "aperture": "光圈"}
         guidance = metadata["filmGuidance"]
@@ -488,7 +491,7 @@ def _clip(scene: dict, clip_id: str) -> dict | None:
 
 
 def quote_generation(session: Session, project_id: str, owner_id: str, payload: dict, settings: Settings, *, manage_transaction: bool = True,
-        canvas_request: bool = False, retry_of: Generation | None = None) -> Generation:
+        canvas_request: bool = False, direct_canvas: bool = False, retry_of: Generation | None = None) -> Generation:
     if manage_transaction:
         lock_write(session)
     project = require_project(session, project_id, owner_id)
@@ -510,13 +513,33 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
         if previous.owner_id != owner_id or previous.input_json["request"] != payload:
             raise AppError(409, "OPERATION_CONFLICT", "该操作标识已用于不同的生成输入")
         return previous
+    if direct_canvas:
+        require_revision(project, payload["expectedRevision"])
     requested_media = canvas_video_inputs.requested_media(payload)
     include_connected_text = bool(retry_of.input_json.get("includeConnectedText")) if retry_of else bool(payload.get("videoInputMode") or requested_media)
     source, source_digest, composition = _canvas_composition(session, project, payload["sceneId"], payload["sourceNodeId"], payload["prompt"], payload.get("outputNodeId"),
-        video_media=tuple(requested_media), ignore_unassigned_media=payload.get("videoInputMode") == "text", include_connected_text=include_connected_text)
+        video_media=tuple(requested_media), ignore_unassigned_media=payload.get("videoInputMode") == "text", include_connected_text=include_connected_text,
+        canvas_video_composer=direct_canvas)
     drama_task = _node_metadata(source).get("dramaTask")
-    apply_reviewed_prompt(session, project, payload["sceneId"], source, composition, payload, "video_prompt",
-        require_draft=canvas_request and drama_task == "clip")
+    if direct_canvas:
+        if source["type"] not in {"config", "video"} or _node_metadata(source).get("materialVideoInput") or _node_metadata(source).get("frameSequenceId"):
+            raise AppError(422, "CANVAS_VIDEO_SOURCE_INVALID", "请在视频生成节点内提交本次视频")
+        if _node_metadata(source).get("outputNodeId") != payload["outputNodeId"]:
+            raise AppError(409, "CANVAS_VIDEO_OUTPUT_CHANGED", "画布中的视频结果节点已经变化，请重新生成")
+        assets = canvas_video_inputs.prompt_assets(requested_media, composition["inputs"])
+        check_source_references(composition["sourcePrompt"], assets)
+        if session.scalar(select(Generation.id).where(Generation.project_id == project.id, Generation.scene_id == payload["sceneId"],
+                Generation.input_json["outputNodeId"].as_string() == payload["outputNodeId"]).limit(1)):
+            raise AppError(409, "VIDEO_OUTPUT_ALREADY_USED", "当前结果节点已用于视频任务")
+        active_rewrite = session.scalar(select(TextGeneration.id).where(TextGeneration.project_id == project.id,
+            TextGeneration.scene_id == payload["sceneId"], TextGeneration.source_node_id == source["id"],
+            TextGeneration.output_node_id == source["id"], TextGeneration.task == "video_prompt",
+            TextGeneration.status.in_(("queued", "submitting", "running"))).limit(1))
+        if active_rewrite:
+            raise AppError(409, "VIDEO_PROMPT_REWRITE_ACTIVE", "当前节点正在改写提示词")
+    else:
+        apply_reviewed_prompt(session, project, payload["sceneId"], source, composition, payload, "video_prompt",
+            require_draft=canvas_request and drama_task == "clip")
     if drama_task not in {None, "clip"}:
         raise AppError(422, "GENERATION_TASK_UNSUPPORTED", "视频模型用于分镜视频，请选择对应的生成功能")
     if payload.get("clipId"):
@@ -556,6 +579,9 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
     canvas_media = canvas_video_inputs.freeze_media(session, project, composition["inputs"], requested_media, payload["duration"], workspace_id, settings, legacy_receipt=legacy_receipt)
     input_seconds = (sum(item.get("durationMs", 0) for item in canvas_media) + 999) // 1000
     quoted = (payload["duration"] + input_seconds) * rates[payload["resolution"]]
+    if direct_canvas and quoted != payload["authorizedCents"]:
+        raise AppError(409, "VIDEO_PRICE_CHANGED", f"本次视频费用上限为 ¥{quoted / 100:.2f}。请核对金额后再次点击生成",
+                       details={"quotedCents": quoted})
     frozen = {
         "provider": selected["providerId"] if selected else "aliyun-wan",
         "workspaceId": workspace_id,
@@ -621,6 +647,8 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
     session.add(generation)
     session.flush()
     session.add(Operation(owner_id=owner_id, project_id=project_id, operation_id=payload["operationId"], kind="generation.quote", payload_hash=digest(payload), response_json={"generationId": generation.id}))
+    if direct_canvas:
+        return _confirm_locked_generation(session, generation, owner_id, confirmation, payload["expectedRevision"], settings)
     if manage_transaction:
         session.commit()
     return generation
@@ -747,6 +775,10 @@ def create_join_generation(session: Session, project_id: str, owner_id: str, pay
 def confirm_generation(session: Session, generation_id: str, owner_id: str, confirmation_hash: str, expected_revision: int, settings: Settings) -> Generation:
     lock_write(session)
     generation = require_generation(session, generation_id, owner_id)
+    return _confirm_locked_generation(session, generation, owner_id, confirmation_hash, expected_revision, settings)
+
+
+def _confirm_locked_generation(session: Session, generation: Generation, owner_id: str, confirmation_hash: str, expected_revision: int, settings: Settings) -> Generation:
     frozen_hash = digest({
         "input": generation.input_json, "projectId": generation.project_id, "sceneId": generation.scene_id,
         "sourceNodeId": generation.source_node_id, "clipId": generation.clip_id,
@@ -773,7 +805,7 @@ def confirm_generation(session: Session, generation_id: str, owner_id: str, conf
         requested_media = canvas_video_inputs.requested_media(request)
         source, current_source, composition = _canvas_composition(session, project, generation.scene_id, generation.source_node_id, generation.input_json["sourcePrompt"], generation.input_json.get("outputNodeId"),
             video_media=tuple(requested_media), ignore_unassigned_media=request.get("videoInputMode") == "text",
-            include_connected_text=generation.input_json.get("includeConnectedText", False))
+            include_connected_text=generation.input_json.get("includeConnectedText", False), canvas_video_composer="authorizedCents" in request)
         if request.get("reviewedPromptTaskId"):
             apply_reviewed_prompt(session, project, generation.scene_id, source, composition, request, "video_prompt")
         if any(composition.get(key) != generation.input_json.get(key) for key in ("sourcePrompt", "prompt", "inputs", "outputNodeId")):

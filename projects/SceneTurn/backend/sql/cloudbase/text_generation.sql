@@ -137,7 +137,7 @@ DECLARE
     v_reserved integer;
     v_now double precision;
     v_budget_id text := 'txt:' || p_actor_id::text;
-    v_inline boolean := p_task = 'image_prompt' AND p_source_id = p_output_id;
+    v_inline boolean := p_task IN ('image_prompt','video_prompt') AND p_source_id = p_output_id;
 BEGIN
     PERFORM sceneturn.require_gateway_access();
     IF p_task IS NULL OR p_task NOT IN ('text','translate','summary','character','prop','scene','plot','shot','video_prompt','image_prompt')
@@ -152,13 +152,19 @@ BEGIN
         OR coalesce(p_frozen_input ->> 'maxTokens', '') !~ '^[0-9]{1,5}$'
         OR (p_frozen_input - ARRAY['inputCompositionVersion','sourcePrompt','prompt','inputs','outputNodeId',
             'request','messages','maxTokens','maxAttempts','promptVersion','inputTokenUpperBound','providerRevision','price',
-            'reviewInputDigest','videoPromptAssets','imagePromptKind','inlineImageRewrite']) <> '{}'::jsonb
-        OR (p_frozen_input ? 'inlineImageRewrite') IS DISTINCT FROM v_inline THEN
+            'reviewInputDigest','videoPromptAssets','imagePromptKind','inlineImageRewrite','inlineVideoRewrite']) <> '{}'::jsonb
+        OR (p_frozen_input ? 'inlineImageRewrite') IS DISTINCT FROM (v_inline AND p_task = 'image_prompt')
+        OR (p_frozen_input ? 'inlineVideoRewrite') IS DISTINCT FROM (v_inline AND p_task = 'video_prompt') THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_REQUEST_INVALID';
     END IF;
-    IF v_inline AND (jsonb_typeof(p_frozen_input -> 'inlineImageRewrite') IS DISTINCT FROM 'object'
+    IF v_inline AND p_task = 'image_prompt' AND (jsonb_typeof(p_frozen_input -> 'inlineImageRewrite') IS DISTINCT FROM 'object'
         OR jsonb_typeof(p_frozen_input #> '{inlineImageRewrite,imagePromptAppliedContext}') IS DISTINCT FROM 'object'
         OR ((p_frozen_input -> 'inlineImageRewrite') - ARRAY['imagePromptAppliedContext', 'imagePromptReferences']) <> '{}'::jsonb) THEN
+        RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_REQUEST_INVALID';
+    END IF;
+    IF v_inline AND p_task = 'video_prompt' AND (jsonb_typeof(p_frozen_input -> 'inlineVideoRewrite') IS DISTINCT FROM 'object'
+        OR jsonb_typeof(p_frozen_input #> '{inlineVideoRewrite,videoPromptAppliedContext}') IS DISTINCT FROM 'object'
+        OR ((p_frozen_input -> 'inlineVideoRewrite') - 'videoPromptAppliedContext') <> '{}'::jsonb) THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_REQUEST_INVALID';
     END IF;
     IF jsonb_array_length(p_frozen_input -> 'messages') <> 2 OR
@@ -207,14 +213,15 @@ BEGIN
         SELECT 1 FROM jsonb_array_elements(v_canvas -> 'nodes') AS node(value) WHERE node.value ->> 'id' = p_source_id
     ) OR NOT EXISTS (
         SELECT 1 FROM jsonb_array_elements(v_canvas -> 'nodes') AS node(value)
-        WHERE node.value ->> 'id' = p_output_id AND node.value ->> 'type' = CASE WHEN v_inline THEN 'config' ELSE 'text' END
+        WHERE node.value ->> 'id' = p_output_id AND (node.value ->> 'type' = CASE WHEN v_inline THEN 'config' ELSE 'text' END
+            OR (v_inline AND p_task = 'video_prompt' AND node.value ->> 'type' = 'video'))
     ) THEN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'TEXT_INPUT_CHANGED';
     END IF;
     IF v_inline AND EXISTS (SELECT 1 FROM sceneturn.text_generations WHERE owner_id = p_actor_id::text
         AND project_id = p_project_id::text AND scene_id = p_scene_id AND source_node_id = p_source_id AND output_node_id = p_source_id
-        AND task = 'image_prompt' AND status IN ('queued','submitting','running')) THEN
-        RAISE SQLSTATE 'PT409' USING MESSAGE = 'IMAGE_PROMPT_REWRITE_ACTIVE';
+        AND task = p_task AND status IN ('queued','submitting','running')) THEN
+        RAISE SQLSTATE 'PT409' USING MESSAGE = upper(p_task) || '_REWRITE_ACTIVE';
     END IF;
     IF p_dispatch_revision IS NULL OR p_due_ms IS NULL OR p_due_ms <= v_now * 1000 OR p_due_ms > (v_now + 120) * 1000 THEN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'TEXT_DISPATCH_REQUIRED';
@@ -415,13 +422,15 @@ BEGIN
         RETURN NULL;
     END IF;
     v_nodes := v_canvas.data_json -> 'nodes';
-    IF p_job.task = 'image_prompt' AND p_job.output_node_id = p_job.source_node_id THEN
+    IF p_job.task IN ('image_prompt','video_prompt') AND p_job.output_node_id = p_job.source_node_id THEN
         SELECT (position - 1)::integer INTO v_target FROM jsonb_array_elements(v_nodes) WITH ORDINALITY AS node(value, position)
-            WHERE node.value ->> 'id' = p_job.source_node_id AND node.value ->> 'type' = 'config';
+            WHERE node.value ->> 'id' = p_job.source_node_id
+                AND (node.value ->> 'type' = 'config' OR (p_job.task = 'video_prompt' AND node.value ->> 'type' = 'video'));
         IF NOT FOUND OR p_job.project_revision <> p_project.revision THEN
             RETURN NULL;
         END IF;
-        v_metadata := coalesce(v_nodes -> v_target -> 'metadata', '{}'::jsonb) || (p_job.input_json::jsonb -> 'inlineImageRewrite')
+        v_metadata := coalesce(v_nodes -> v_target -> 'metadata', '{}'::jsonb)
+            || (p_job.input_json::jsonb -> (CASE WHEN p_job.task = 'image_prompt' THEN 'inlineImageRewrite' ELSE 'inlineVideoRewrite' END))
             || jsonb_build_object('composerContent', p_output);
     ELSE
         SELECT (position - 1)::integer INTO v_target FROM jsonb_array_elements(v_nodes) WITH ORDINALITY AS node(value, position)

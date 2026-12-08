@@ -70,6 +70,7 @@ export type CanvasNodeMetadata = {
     composerContent?: string;
     imagePromptReferences?: string[];
     imagePromptAppliedContext?: { texts?: Record<string, string>; filmGuidance?: CanvasNodeMetadata['filmGuidance'] };
+    videoPromptAppliedContext?: { texts?: Record<string, string>; filmGuidance?: CanvasNodeMetadata['filmGuidance'] };
     prompt?: string;
     status?: CanvasNodeStatus;
     errorDetails?: string;
@@ -78,6 +79,7 @@ export type CanvasNodeMetadata = {
     dramaTask?: string;
     composerTask?: string | null;
     frameSequenceId?: string;
+    materialVideoInput?: boolean;
     ecommercePurposes?: string;
     ecommerceSizes?: string;
     ecommercePurpose?: string;

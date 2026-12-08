@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { addCanvasNode, createProjectFromList, enterManualStudio } from './manual-studio';
+import { addCanvasNode, createHistoricalQuote, createProjectFromList, enterManualStudio } from './manual-studio';
 
 test.use({ viewport: { width: 1440, height: 1000 } });
 
@@ -207,16 +207,11 @@ test('视频节点保存首尾帧、镜头剧本和画幅，真实确认卡展�
   const saved = await (await page.request.get(`/api/v1/projects/${id}`)).json();
   const metadata = saved.canvases[0].nodes.find((node: { id: string }) => node.id === config.id).metadata;
   expect(metadata).toMatchObject({ videoSourceMode: 'frames', videoRatio: '9:16', firstFrameNodeId: firstImage.id, lastFrameNodeId: endImage.id });
-  const quoted = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/generations/quote'));
-  await editor.getByTestId('generation-quote').click();
-  const quote = await quoted;
-  expect(quote.status()).toBe(201);
-  const { generation } = await quote.json();
+  await expect(editor.getByTestId('generation-quote')).toBeDisabled();
+  const generation = await createHistoricalQuote(page, id!, config.id);
   expect(generation.status).toBe('awaiting_confirmation');
   expect(generation.reservedCents).toBe(0);
   expect(generation.remoteTaskId).toBeNull();
-  await page.reload();
-  await editor.getByTestId('canvas-node-header').click();
   await editor.locator(`[data-task-id="${generation.id}"]`).getByTestId('generation-open-review').click();
   const card = page.getByRole('dialog', { name: '核对视频生成' });
   await expect(card.getByTestId('generation-composed-input')).toContainText('风吹过花丛');

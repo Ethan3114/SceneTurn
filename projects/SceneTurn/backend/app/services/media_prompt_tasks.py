@@ -1,25 +1,24 @@
 import json
 
 from app.core.errors import AppError
-from app.services.canvas_video_inputs import requested_media
-from app.services.generation import COMPOSER_REFERENCE, image_prompt_applied_context
+from app.services.canvas_video_inputs import prompt_assets, requested_media
+from app.services.generation import COMPOSER_REFERENCE, media_prompt_applied_context
 from app.services.prompt_body_validation import check_source_references
 from app.services.prompt_review import review_input_digest
 
 
 MEDIA_PROMPT_TASKS = {"image_prompt", "video_prompt"}
-_ROLES = {"first_frame": "首帧", "last_frame": "尾帧", "reference_image": "参考图", "reference_video": "参考视频"}
 
 
 def text_output_node(payload: dict) -> str | None:
-    if payload["task"] == "image_prompt" and payload["sourceNodeId"] == payload["outputNodeId"]:
+    if payload["task"] in MEDIA_PROMPT_TASKS and payload["sourceNodeId"] == payload["outputNodeId"]:
         return None
     return payload["outputNodeId"]
 
 
 def image_rewrite_metadata(source: dict, composition: dict) -> dict:
     references = list(dict.fromkeys(COMPOSER_REFERENCE.findall(composition["sourcePrompt"])))
-    metadata = {"imagePromptAppliedContext": image_prompt_applied_context(composition["inputs"], source.get("metadata", {}))}
+    metadata = {"imagePromptAppliedContext": media_prompt_applied_context(composition["inputs"], source.get("metadata", {}))}
     if references:
         metadata["imagePromptReferences"] = references
     return metadata
@@ -31,6 +30,7 @@ def composition_options(payload: dict, accepts_images: bool = False) -> dict:
         options = payload.get("videoPromptInputs", {"videoInputMode": "text"})
         media = tuple(requested_media(options))
         return {"generation_mode": "video", "output_type": "text", "video_media": media,
+                "canvas_video_composer": bool(payload.get("sourceNodeId") and text_output_node(payload) is None),
                 "ignore_unassigned_media": options.get("videoInputMode") == "text",
                 "include_connected_text": bool(options.get("videoInputMode") or media)}
     if task == "image_prompt":
@@ -57,18 +57,11 @@ def freeze_prompt_review(payload: dict, source: dict, composition: dict) -> None
                 raise AppError(422, "CANVAS_IMAGE_SOURCE_INVALID", "请在图片生成节点内改写提示词")
             composition["inlineImageRewrite"] = image_rewrite_metadata(source, composition)
         return
-    by_node = {item["nodeId"]: item for item in composition["inputs"]}
-    assets = []
-    image_number = 0
-    for kind, node_id in requested_media(payload.get("videoPromptInputs") or {}):
-        item = by_node.get(node_id)
-        expected = "video" if kind == "reference_video" else "image"
-        if item is None or item["type"] != expected or not (item.get("assetId") or item.get("storageKey")):
-            raise AppError(422, "VIDEO_MEDIA_INPUT_NOT_READY", "请选择已连接到本镜头并保存到项目中的对应参考素材")
-        if expected == "image":
-            image_number += 1
-        assets.append({"reference": "@视频1" if expected == "video" else f"@图片{image_number}",
-                       "role": _ROLES[kind], "canvasLabel": item["label"], "title": item["title"]})
+    if payload.get("sourceNodeId") and text_output_node(payload) is None:
+        if source["type"] not in {"config", "video"} or metadata.get("materialVideoInput") or metadata.get("frameSequenceId") or metadata.get("dramaTask") not in {None, "clip"}:
+            raise AppError(422, "CANVAS_VIDEO_SOURCE_INVALID", "请在视频生成节点内改写提示词")
+        composition["inlineVideoRewrite"] = {"videoPromptAppliedContext": media_prompt_applied_context(composition["inputs"], metadata)}
+    assets = prompt_assets(requested_media(payload.get("videoPromptInputs") or {}), composition["inputs"])
     composition["videoPromptAssets"] = assets
     check_source_references(payload["prompt"], assets)
 

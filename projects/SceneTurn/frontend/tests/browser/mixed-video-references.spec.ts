@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createProjectFromList } from './manual-studio';
+import { createHistoricalQuote, createProjectFromList } from './manual-studio';
 
 test.use({ viewport: { width: 1440, height: 1000 } });
 
@@ -48,7 +48,7 @@ test('Wan 生成器保存混合引用、首尾帧与旧视频编辑的真实输�
   const submitted: string[] = [];
   page.on('request', (request) => {
     const pathname = new URL(request.url()).pathname;
-    if (request.method() === 'POST' && /\/generations\/[^/]+\/confirm$/.test(pathname)) submitted.push(pathname);
+    if (request.method() === 'POST' && (/\/generations\/[^/]+\/confirm$/.test(pathname) || pathname.endsWith('/generations/submit'))) submitted.push(pathname);
   });
   const account = await page.request.post('/api/v1/auth/register', { data: {
     email: `mixed-video-${crypto.randomUUID()}@example.com`, password: crypto.randomUUID(),
@@ -168,7 +168,7 @@ test('Wan 生成器保存混合引用、首尾帧与旧视频编辑的真实输�
   await expect(mentions.getByRole('button').filter({ hasText: opening.title })).toHaveCount(0);
   await expect(mentions.getByRole('button').filter({ hasText: originalVideo.title })).toHaveCount(0);
   await prompt.fill('保持花瓣纹理，表现夜风中花丛的层次。');
-  await expect(editor.getByTestId('generation-quote')).toBeEnabled();
+  await expect(editor.getByTestId('generation-quote')).toBeDisabled();
   await referenceTrigger.click();
   await first.check();
   await referenceTrigger.click();
@@ -180,11 +180,12 @@ test('Wan 生成器保存混合引用、首尾帧与旧视频编辑的真实输�
   await endingReference.click();
 
   const quote = async () => {
-    const received = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/generations/quote'));
-    await editor.getByTestId('generation-quote').click();
-    const response = await received;
-    expect(response.status()).toBe(201);
-    return { request: response.request().postDataJSON(), generation: (await response.json()).generation };
+    await expect(editor.getByTestId('generation-quote')).toBeDisabled();
+    await page.getByTestId('canvas-save').click();
+    await expect(page.getByTestId('save-status')).toContainText('已保存');
+    const generation = await createHistoricalQuote(page, projectId!, generator.id);
+    await editor.locator(`[data-task-id="${generation.id}"]`).getByTestId('generation-open-review').press('Enter');
+    return { request: generation.input.request, generation };
   };
   const mixed = await quote();
   expect(mixed.request).toMatchObject({ videoInputMode: 'reference', referenceVideoNodeId: originalVideo.id, referenceImageNodeIds: [closing.id, opening.id] });
