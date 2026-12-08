@@ -37,9 +37,32 @@ def adopted_image_references(session, run, handoff):
              "role": adopted[(job.run_id, job.node_id, job.artifact_hash)]} for job in images if job.asset_id]
 
 
-def validate_reference_assets(session, project, asset_ids, settings, frozen=None):
-    if len(asset_ids) > 5 or len(set(asset_ids)) != len(asset_ids):
-        raise AppError(422, "MATERIAL_REFERENCE_ASSET_LIMIT", "参考图片最多选择5张，且不能重复")
+def validate_reference_file(asset, settings, frozen_sha256=None):
+    if asset.mime_type not in IMAGE_MIME_TYPES:
+        raise AppError(422, "MATERIAL_REFERENCE_IMAGE_REQUIRED", "参考素材必须是PNG、JPEG、WebP或GIF图片")
+    path = resolve_asset_path(settings, asset.relpath)
+    size = path.stat().st_size
+    if size > MAX_IMAGE_BYTES:
+        raise AppError(422, "MATERIAL_REFERENCE_IMAGE_TOO_LARGE", "单张参考图片不能超过32MiB")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if size != asset.bytes or digest != asset.sha256 or (frozen_sha256 is not None and digest != frozen_sha256):
+        raise AppError(409, "MATERIAL_REFERENCE_ASSET_CHANGED", "参考图片内容已经变化，请重新选择当前版本")
+    if filetype.guess_mime(str(path)) != asset.mime_type:
+        raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片的真实文件类型与登记类型不一致")
+    try:
+        with Image.open(path) as image:
+            if Image.MIME.get(image.format) != asset.mime_type:
+                raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片的真实文件类型与登记类型不一致")
+            image.verify()
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
+        raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片文件无法完整读取") from error
+    return digest
+
+
+def validate_reference_assets(session, project, asset_ids, settings, frozen=None, *, limit=5):
+    if len(asset_ids) > limit or len(set(asset_ids)) != len(asset_ids):
+        raise AppError(422, "MATERIAL_REFERENCE_ASSET_LIMIT", f"参考图片最多选择{limit}张，且不能重复")
     expected = {item["assetId"]: item for item in frozen or []}
     if asset_ids and settings is None:
         settings = get_settings()
@@ -48,24 +71,7 @@ def validate_reference_assets(session, project, asset_ids, settings, frozen=None
         asset = session.scalar(select(Asset).where(Asset.id == identifier, Asset.owner_id == project.owner_id, Asset.project_id == project.id))
         if asset is None:
             raise AppError(422, "MATERIAL_REFERENCE_ASSET_INVALID", "参考图片不属于当前用户与项目")
-        if asset.mime_type not in IMAGE_MIME_TYPES:
-            raise AppError(422, "MATERIAL_REFERENCE_IMAGE_REQUIRED", "参考素材必须是PNG、JPEG、WebP或GIF图片")
-        path = resolve_asset_path(settings, asset.relpath)
-        if path.stat().st_size > MAX_IMAGE_BYTES:
-            raise AppError(422, "MATERIAL_REFERENCE_IMAGE_TOO_LARGE", "单张参考图片不能超过32MiB")
-        with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest != asset.sha256 or path.stat().st_size != asset.bytes or (identifier in expected and digest != expected[identifier]["sha256"]):
-            raise AppError(409, "MATERIAL_REFERENCE_ASSET_CHANGED", "参考图片内容已经变化，请重新选择当前版本")
-        if filetype.guess_mime(str(path)) != asset.mime_type:
-            raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片的真实文件类型与登记类型不一致")
-        try:
-            with Image.open(path) as image:
-                if Image.MIME.get(image.format) != asset.mime_type:
-                    raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片的真实文件类型与登记类型不一致")
-                image.verify()
-        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
-            raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片文件无法完整读取") from error
+        digest = validate_reference_file(asset, settings, expected.get(identifier, {}).get("sha256"))
         result.append(expected.get(identifier, {"assetId": asset.id, "name": asset.name, "sha256": digest}))
     return result
 

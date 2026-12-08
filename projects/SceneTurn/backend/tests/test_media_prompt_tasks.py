@@ -1,22 +1,28 @@
+import base64
+import io
+import json
 from contextlib import closing
 
 import pytest
+from PIL import Image
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.api.text_generations import TextCreate
-from app.core.config import sqlite_database_path
+from app.core.config import Settings, sqlite_database_path
 from app.core.errors import AppError
 from app.models import Project
 from app.services.cloudbase_text import _compose
 from app.services.generation import _canvas_composition_snapshot, media_prompt_applied_context
 from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input
+from app.services.material_references import validate_reference_assets
 from app.services.prompts.realistic_skin import skin_reference
 from app.services.prompts.text import VIDEO_PROMPT_VERSION, text_prompt_version
 from app.services.prompt_body_validation import check_source_references, media_prompt_error
 from app.services.prompt_review import review_input_digest
-from app.services.text_generation import _format_result, _video_preview_images, text_instruction
+from app.services.text_generation import _format_result, _text_image_messages, text_instruction
+from app.services.text_vision import rewrite_image_ids, vision_token_allowance
 from app.services.text_provider import task_instructions
 from conftest import PRODUCT_ROOT
 from test_api import create_project, registered_client
@@ -250,26 +256,88 @@ def test_video_user_message_contains_only_the_selected_frame_bindings(with_end):
     assert "从本镜原文与已连接资料中确定实际出场的人物、道具、地点和动作" in message
 
 
-def test_video_preview_order_for_uploaded_assets(live_service, sample_input_media):
+@pytest.mark.parametrize("task", ["video_prompt", "image_prompt"])
+def test_model_receives_selected_project_images_in_canvas_reference_order(live_service, sample_input_media, task):
     client, _ = registered_client(live_service)
+    paths = [sample_input_media["image"][0], PRODUCT_ROOT / "frontend/public/sceneturn/icon.png"]
     with closing(client):
         project_id = create_project(client)["project"]["id"]
         assets = []
-        for path, mime in (sample_input_media["image"], (PRODUCT_ROOT / "frontend/public/sceneturn/icon.png", "image/png")):
-            response = client.post(f"/projects/{project_id}/assets", files={"file": (path.name, path.read_bytes(), mime)})
+        for path in paths:
+            response = client.post(f"/projects/{project_id}/assets", files={"file": (path.name, path.read_bytes(), "image/png")})
             response.raise_for_status()
             assets.append(response.json()["asset"]["id"])
-    payload = {"task": "video_prompt", "prompt": "先展示纹样，再依次展示配色。", "videoPromptInputs": {
-        "videoInputMode": "reference", "referenceImageNodeIds": ["c", "b", "a"]}}
-    composition = {"sourcePrompt": payload["prompt"], "inputs": [{"nodeId": node_id, "storageKey": asset_id, "type": "image",
-        "label": f"图{index}", "title": "参考样张"} for index, (node_id, asset_id) in enumerate(zip("abc", [assets[0], assets[1], assets[0]]), 1)]}
+    payload = {"task": task, "prompt": "先展示纹样，再依次展示配色。", "videoPromptInputs": {
+        "videoInputMode": "reference", "referenceImageNodeIds": ["b", "a", "c"]}}
+    composition = {"sourcePrompt": payload["prompt"], "prompt": payload["prompt"], "inputs": [
+        {"nodeId": node_id, "storageKey": asset_id, "type": "image", "label": f"参考图{index}", "title": "图片节点" if index == 1 else "分镜图结果"}
+        for index, (node_id, asset_id) in enumerate(zip("abc", [assets[0], assets[1], assets[0]]), 1)]}
     freeze_prompt_review(payload, {}, composition)
+    with pytest.raises(AppError, match="最多1张"):
+        rewrite_image_ids(payload, composition, 1)
+    selected = rewrite_image_ids(payload, composition, 10)
+    order = [1, 0] if task == "video_prompt" else [0, 1]
+    assert selected == [assets[index] for index in order]
+    descriptions = composition["videoPromptAssets" if task == "video_prompt" else "imagePromptAssets"]
+    assert [item["previewImageNumber"] for item in descriptions] == ([1, 2, 2] if task == "video_prompt" else [1, 2, 1])
+    settings = Settings(data_dir=live_service.data_dir)
     engine = create_engine("sqlite:///" + str(sqlite_database_path(live_service.data_dir)))
     with Session(engine) as session:
         project = session.get(Project, project_id)
-        assert _video_preview_images(session, project, payload, composition, 1) == [assets[0]]
+        composition["imageReferences"] = validate_reference_assets(session, project, selected, settings, limit=10)
+        composition["messages"] = [{"role": "user", "content": model_input(payload, {}, composition, len(selected))}]
+        outgoing = _text_image_messages(session, project, composition, settings, qwen=False)
     engine.dispose()
-    assert [item.get("previewImageNumber") for item in composition["videoPromptAssets"]] == [1, None, 1]
+    assert "data:image" not in json.dumps(composition)
+    parts = outgoing[-1]["content"]
+    assert all(f'"currentFileName": "{path.name}"' in parts[0]["text"] for path in paths)
+    assert [part["type"] for part in parts] == ["text", "text", "image_url", "text", "image_url"]
+    for number, original_index in enumerate(order, 1):
+        label = parts[number * 2 - 1]["text"]
+        for item in descriptions:
+            assert (item["reference"] in label) == (item["previewImageNumber"] == number)
+        data = base64.b64decode(parts[number * 2]["image_url"]["url"].removeprefix("data:image/jpeg;base64,"), validate=True)
+        with Image.open(io.BytesIO(data)) as attached, Image.open(paths[original_index]) as original:
+            assert attached.format == "JPEG" and attached.size == original.size
+            displayed = Image.new("RGBA", original.size, "white")
+            displayed.alpha_composite(original.convert("RGBA"))
+            assert attached.resize((1, 1)).getpixel((0, 0)) == pytest.approx(displayed.convert("RGB").resize((1, 1)).getpixel((0, 0)), abs=2)
+    assert vision_token_allowance(composition, len(selected)) >= 2048 + sum(len(parts[index]["text"].encode()) for index in (1, 3))
+
+
+def test_deepseek_delivers_ten_selected_images_and_rejects_changed_or_foreign_assets(live_service):
+    client, _ = registered_client(live_service)
+    with closing(client):
+        project_id = create_project(client)["project"]["id"]
+        other_id = create_project(client)["project"]["id"]
+        images = []
+        for index in range(10):
+            path = PRODUCT_ROOT / f"frontend/public/sceneturn/canvas/guidance/color-{index}.webp"
+            response = client.post(f"/projects/{project_id}/assets", files={"file": (path.name, path.read_bytes(), "image/webp")})
+            response.raise_for_status()
+            images.append({"nodeId": str(index), "type": "image", "storageKey": response.json()["asset"]["id"],
+                           "title": f"色彩样片{index}", "label": f"图{index + 1}"})
+    payload = {"task": "video_prompt", "prompt": "沿用这些素材中的颜色。", "videoPromptInputs": {
+        "videoInputMode": "reference", "referenceImageNodeIds": [item["nodeId"] for item in reversed(images)]}}
+    composition = {"sourcePrompt": payload["prompt"], "prompt": payload["prompt"], "inputs": images}
+    freeze_prompt_review(payload, {}, composition)
+    selected = rewrite_image_ids(payload, composition, 10)
+    assert selected == [item["storageKey"] for item in reversed(images)]
+    settings = Settings(data_dir=live_service.data_dir)
+    engine = create_engine("sqlite:///" + str(sqlite_database_path(live_service.data_dir)))
+    with Session(engine) as session:
+        project = session.get(Project, project_id)
+        composition["imageReferences"] = validate_reference_assets(session, project, selected, settings, limit=10)
+        composition["messages"] = [{"role": "user", "content": model_input(payload, {}, composition, len(selected))}]
+        parts = _text_image_messages(session, project, composition, settings, qwen=False)[-1]["content"]
+        assert [part["type"] for part in parts[1:]] == ["text", "image_url"] * 10
+        assert [part["text"] for part in parts[1::2]] == [f"第{index}张实际图片，对应画布引用@图片{index}。" for index in range(1, 11)]
+        with pytest.raises(AppError, match="不属于当前用户与项目"):
+            _text_image_messages(session, session.get(Project, other_id), composition, settings, qwen=False)
+        composition["imageReferences"][0]["sha256"] = composition["imageReferences"][1]["sha256"]
+        with pytest.raises(AppError, match="内容已经变化"):
+            _text_image_messages(session, project, composition, settings, qwen=False)
+    engine.dispose()
 
 
 @pytest.mark.parametrize("mode,rule", [("text", "滴答"), ("frames", "作为尾帧"), ("reference", "格线"), ("edit", "遮挡"), ("extend", "往后延长")])

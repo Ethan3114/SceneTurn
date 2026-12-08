@@ -10,14 +10,19 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.security import decode_secret
 from app.models import TextGeneration, User
+from app.services.cloudbase_assets import CloudBaseAssetRepository
 from app.services.cloudbase_database import call_cloudbase_rpc
 from app.services.deployment_queue import DeploymentQueueError, DispatchMarker, epoch_milliseconds
 from app.services.generation import _canvas_composition_snapshot, digest
-from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, text_output_node, video_prompt_mode
+from app.services.material_references import validate_reference_file
+from app.services.media import resolve_asset_path
+from app.services.media_prompt_tasks import MEDIA_PROMPT_TASKS, composition_options, freeze_prompt_review, model_input, text_output_node, video_prompt_mode
 from app.services.prompts.text import text_prompt_version
 from app.services.text_generation import parse_text_completion, text_instruction, text_quality_issues, text_view
 from app.services.text_provider import MODEL, TextProviderFailure, complete_text, current_price
+from app.services.text_vision import preview_url, rewrite_image_ids, vision_messages, vision_token_allowance
 from app.services.transfer_dispatch import transfer_queue
+from app.services.wan import MAX_REFERENCE_IMAGES
 
 
 logger = logging.getLogger("sceneturn")
@@ -53,6 +58,24 @@ class CloudBaseTextRepository:
 
     def _prepare(self, owner_id: str, project_id: str, scene_id: str) -> dict:
         return self._call("prepare", p_actor_id=owner_id, p_project_id=project_id, p_scene_id=scene_id)
+
+    def _reference_asset(self, owner_id: str, project_id: str, identifier: str):
+        asset = CloudBaseAssetRepository(self.settings).get(owner_id, identifier)
+        if asset.project_id != project_id:
+            raise AppError(422, "MATERIAL_REFERENCE_ASSET_INVALID", "参考图片不属于当前项目")
+        return asset
+
+    def _messages_with_images(self, job: dict) -> list[dict]:
+        inputs = job["input_json"]
+        urls = []
+        for item in inputs.get("imageReferences", []):
+            asset = self._reference_asset(job["owner_id"], job["project_id"], item["assetId"])
+            try:
+                digest = validate_reference_file(asset, self.settings, item["sha256"])
+                urls.append(preview_url(resolve_asset_path(self.settings, asset.relpath).read_bytes(), digest))
+            except OSError as error:
+                raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片文件无法完整读取") from error
+        return vision_messages(inputs["messages"], inputs, urls)
 
     def _publish(self, job_id: UUID, delay_ms: int) -> DispatchMarker:
         if self.queue is None:
@@ -95,8 +118,18 @@ class CloudBaseTextRepository:
         source, source_digest, composition = _compose(context, payload, requested_task=payload["task"])
         freeze_prompt_review(payload, source, composition)
         image_count = sum(item["type"] == "image" for item in composition["inputs"])
+        references = []
+        if payload["task"] in MEDIA_PROMPT_TASKS:
+            for identifier in rewrite_image_ids(payload, composition, MAX_REFERENCE_IMAGES):
+                asset = self._reference_asset(user.id, project_id, identifier)
+                references.append({"assetId": asset.id, "name": asset.name, "sha256": validate_reference_file(asset, self.settings)})
+            if references:
+                composition["imageReferences"] = references
+                composition["visionTokenAllowance"] = vision_token_allowance(composition, len(references))
+            if payload["task"] == "video_prompt":
+                image_count = len(references)
         instruction = text_instruction(payload["task"], source, payload["prompt"], image_count, video_prompt_mode(payload))
-        message = model_input(payload, source, composition, 0)
+        message = model_input(payload, source, composition, len(references))
         messages = [{"role": "system", "content": instruction}, {"role": "user", "content": message}]
         frozen = {**composition, "request": payload, "messages": messages, "maxTokens": maximum,
                   "promptVersion": text_prompt_version(payload["task"], source)}
@@ -204,6 +237,11 @@ class CloudBaseTextRepository:
                 error=("TEXT_NOT_CONFIGURED", "文字供应商配置无法读取，请重新保存配置"))
             return
         inputs = job["input_json"]
+        try:
+            messages = await asyncio.to_thread(self._messages_with_images, job)
+        except AppError as error:
+            await asyncio.to_thread(self._finish, job["id"], worker_id, "failed", error=(error.code, error.message))
+            return
         timeout = min(self.settings.text_timeout, job["lease_expires_at"] - time.time() - 15)
         if timeout <= 0:
             await asyncio.to_thread(self._finish, job["id"], worker_id, "failed",
@@ -211,7 +249,7 @@ class CloudBaseTextRepository:
             return
         try:
             async with asyncio.timeout(timeout):
-                response = await complete_text(key, inputs["messages"], inputs["maxTokens"], self.settings)
+                response = await complete_text(key, messages, inputs["maxTokens"], self.settings)
         except TextProviderFailure as error:
             await asyncio.to_thread(self._finish, job["id"], worker_id, "unknown" if error.unknown else "failed", error=(error.code, error.message))
             return

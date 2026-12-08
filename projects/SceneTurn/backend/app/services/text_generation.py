@@ -1,13 +1,10 @@
 import asyncio
-import base64
 import copy
-import io
 import json
 import time
 import uuid
 from collections import Counter
 
-from PIL import Image, ImageOps
 from pydantic import ValidationError
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
@@ -16,19 +13,20 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.db import poll_worker_database
 from app.models import Asset, Budget, Canvas, Operation, Project, TextGeneration, TextUsageLedger, User
-from app.services.canvas_video_inputs import requested_media
-from app.services.material_references import IMAGE_MIME_TYPES, validate_reference_assets
+from app.services.material_references import validate_reference_assets
 from app.services.media import resolve_asset_path
-from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, image_rewrite_metadata, model_input, text_output_node, video_prompt_mode
+from app.services.media_prompt_tasks import MEDIA_PROMPT_TASKS, composition_options, freeze_prompt_review, image_rewrite_metadata, model_input, text_output_node, video_prompt_mode
 from app.services.prompt_body_validation import media_prompt_error
 from app.services.prompt_review import apply_reviewed_prompt
 from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest
 from app.services.projects import get_operation, iso_timestamp, lock_write, record_project_version, require_project, require_revision, save_operation
-from app.services.prompts.text import STRUCTURED_VIDEO_VERSIONS, VIDEO_PROMPT_VERSION, text_prompt_version
-from app.services.video_prompt_result import TimedVideoPromptResult, VideoPromptResult
+from app.services.prompts.text import PER_SECOND_VIDEO_VERSIONS, STRUCTURED_VIDEO_VERSIONS, VIDEO_PROMPT_VERSION, text_prompt_version
+from app.services.video_prompt_result import TimedVideoPromptResult, VideoPromptResult, VisualVideoPromptResult
 from app.services.text_provider import RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
 from app.services.providers import freeze_selection, frozen_key, profile, project_defaults
 from app.services.qwen import complete_qwen, endpoint as qwen_endpoint, request_body as qwen_request_body
+from app.services.text_vision import preview_url, rewrite_image_ids, vision_messages, vision_token_allowance
+from app.services.wan import MAX_REFERENCE_IMAGES
 
 
 def text_view(job: TextGeneration) -> dict:
@@ -104,24 +102,22 @@ def text_instruction(task: str, source: dict, instruction: str = "", reference_c
     return task_instructions(task, instruction, reference_count, image_kind=metadata.get("dramaTask"), video_mode=video_mode)
 
 
-def _video_preview_images(session: Session, project: Project, payload: dict, composition: dict, limit: int) -> list[str]:
-    inputs = {item["nodeId"]: item for item in composition["inputs"]}
-    selected = []
-    media = requested_media(payload.get("videoPromptInputs") or {})
-    for (kind, node_id), description in zip(media, composition["videoPromptAssets"], strict=True):
-        if kind == "reference_video":
-            continue
-        item = inputs[node_id]
-        identifier = item.get("storageKey") or item["assetId"]
-        asset = session.scalar(select(Asset).where(Asset.id == identifier, Asset.owner_id == project.owner_id, Asset.project_id == project.id))
-        if asset is None:
-            raise AppError(422, "MATERIAL_REFERENCE_ASSET_INVALID", "参考图片不属于当前用户与项目")
-        if identifier in selected:
-            description["previewImageNumber"] = selected.index(identifier) + 1
-        elif len(selected) < limit and asset.mime_type in IMAGE_MIME_TYPES:
-            selected.append(identifier)
-            description["previewImageNumber"] = len(selected)
-    return selected
+def _text_image_messages(session: Session, project: Project, frozen: dict, settings: Settings, *, qwen: bool) -> list[dict]:
+    references = frozen.get("imageReferences", [])
+    if not references:
+        return vision_messages(frozen["messages"], frozen, [])
+    try:
+        limit = 5 if qwen else MAX_REFERENCE_IMAGES
+        validate_reference_assets(session, project, [item["assetId"] for item in references], settings, references, limit=limit)
+        urls = []
+        for reference in references:
+            asset = session.get(Asset, reference["assetId"])
+            path = resolve_asset_path(settings, asset.relpath)
+            urls.append(preview_url(path.read_bytes(), reference["sha256"], max_side=1024 if qwen else 1600,
+                                    legacy=frozen.get("visionInputVersion") != 1))
+    except OSError as error:
+        raise AppError(422, "MATERIAL_REFERENCE_IMAGE_INVALID", "参考图片文件无法完整读取") from error
+    return vision_messages(frozen["messages"], frozen, urls)
 
 
 def create_text_job(session: Session, project_id: str, user: User, payload: dict, settings: Settings) -> TextGeneration:
@@ -151,19 +147,25 @@ def create_text_job(session: Session, project_id: str, user: User, payload: dict
     selection = freeze_selection(session, user.id, project, "text", model_id)
     freeze_prompt_review(payload, source, composition)
     reference_ids = [item.get("storageKey") or item.get("assetId") for item in composition["inputs"] if item["type"] == "image"]
-    previews = _video_preview_images(session, project, payload, composition, selection["capabilities"]["maxReferences"]) if qwen and payload["task"] == "video_prompt" else reference_ids
-    references = validate_reference_assets(session, project, previews, settings) if previews and qwen and payload["task"] != "translate" else []
+    limit = selection["capabilities"]["maxReferences"] if qwen else MAX_REFERENCE_IMAGES
+    if payload["task"] in MEDIA_PROMPT_TASKS:
+        previews = rewrite_image_ids(payload, composition, limit)
+    else:
+        previews = reference_ids if qwen and payload["task"] != "translate" else []
+    references = validate_reference_assets(session, project, previews, settings, limit=limit)
+    if references:
+        composition["imageReferences"] = references
     maximum = payload.get("maxTokens") or settings.text_max_output_tokens
     if maximum > settings.text_max_output_tokens:
         raise AppError(422, "TEXT_OUTPUT_LIMIT", "本次输出Token上限超过平台配置")
-    instruction = text_instruction(payload["task"], source, payload["prompt"], len(reference_ids), video_prompt_mode(payload))
+    reference_count = len(references) if payload["task"] == "video_prompt" else len(reference_ids)
+    instruction = text_instruction(payload["task"], source, payload["prompt"], reference_count, video_prompt_mode(payload))
     messages = [{"role": "system", "content": instruction}, {"role": "user", "content": model_input(payload, source, composition, len(references))}]
     input_upper_bound = sum(len(item["content"].encode("utf-8")) for item in messages) + 1024
     qwen_body = qwen_request_body(messages, maximum) if qwen else None
     if qwen:
-        input_upper_bound = len(json.dumps(qwen_body, ensure_ascii=False).encode("utf-8")) + 2048 + 4096 * len(references)
-    if references:
-        composition["imageReferences"] = references
+        input_upper_bound = len(json.dumps(qwen_body, ensure_ascii=False).encode("utf-8")) + 2048
+    input_upper_bound += vision_token_allowance(composition, len(references), qwen=qwen)
     upper_price = selection["price"] if qwen else {"cacheHitMicrosPerMillion": 40000, "cacheMissMicrosPerMillion": 2000000, "outputMicrosPerMillion": 8000000}
     reserved = cost_micros(0, input_upper_bound, maximum, upper_price)
     if reserved > settings.max_generation_cents * 10000:
@@ -306,14 +308,23 @@ def parse_text_result(task: str, source_prompt: str, raw: str, composition: dict
     try:
         version = composition.get("promptVersion")
         if task == "video_prompt" and version in STRUCTURED_VIDEO_VERSIONS:
-            schema = VideoPromptResult if version == VIDEO_PROMPT_VERSION else TimedVideoPromptResult
-            video = schema.model_validate_json(raw)
+            selected = composition.get("videoPromptAssets", [])
+            if version == VIDEO_PROMPT_VERSION and any(item["reference"].startswith("@图片") for item in selected):
+                video = VisualVideoPromptResult.model_validate_json(raw)
+                try:
+                    asset_text = video.asset_lines(selected)
+                except ValueError:
+                    return None, None, ("TEXT_REFERENCE_CHANGED", "参考素材的编号、数量或顺序与本次选择不符")
+            else:
+                schema = VideoPromptResult if version in PER_SECOND_VIDEO_VERSIONS else TimedVideoPromptResult
+                video = schema.model_validate_json(raw)
+                asset_text = video.assets
             duration = composition.get("videoPromptSeconds")
             if duration is not None and video.shots[-1].end != duration:
                 return None, None, ("VIDEO_PROMPT_DURATION_CHANGED", "镜头时间段须覆盖画布指定的完整时长")
-            if error := media_prompt_error(task, video.assets, source_prompt, composition):
+            if error := media_prompt_error(task, asset_text, source_prompt, composition):
                 return None, None, error
-            result = RESULTS[task].model_validate({"text": video.render()}).model_dump()
+            result = RESULTS[task].model_validate({"text": video.render(asset_text)}).model_dump()
         else:
             result = RESULTS[task].model_validate_json(raw).model_dump()
     except ValidationError:
@@ -394,25 +405,19 @@ async def _run_text(settings: Settings, factory: sessionmaker, worker_id: str, i
             job.status, job.error_code, job.error_message = "interrupted", "TEXT_INPUT_CHANGED", "提交前来源或引用已变化，请重新提交当前输入"
             session.commit()
             return
+        try:
+            messages = _text_image_messages(session, project, job.input_json, settings, qwen=qwen)
+        except AppError as error:
+            _settle(session, job, 0)
+            job.status, job.error_code, job.error_message = "failed", error.code, error.message
+            job.updated_at = job.finished_at = time.time()
+            session.commit()
+            return
         key = frozen_key(session, job.owner_id, snapshot, settings)
         job.status, job.lease_owner, job.lease_expires_at = "submitting", worker_id, time.time() + settings.text_timeout + 60
         job.started_at, job.updated_at = time.time(), time.time()
         job.input_json = {**job.input_json, "price": snapshot["price"] if qwen else current_price(time.time()), "submittedAt": iso_timestamp(time.time())}
-        messages, maximum = job.input_json["messages"], job.input_json["maxTokens"]
-        references = job.input_json.get("imageReferences", [])
-        if references:
-            validate_reference_assets(session, project, [item["assetId"] for item in references], settings, references)
-            parts = [{"type": "text", "text": messages[-1]["content"]}]
-            for ref in references:
-                asset = session.get(Asset, ref["assetId"])
-                with Image.open(resolve_asset_path(settings, asset.relpath)) as original:
-                    picture = ImageOps.exif_transpose(original).convert("RGB")
-                    picture.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-                    encoded = io.BytesIO()
-                    picture.save(encoded, format="JPEG", quality=88)
-                url = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
-                parts.append({"type": "image_url", "image_url": {"url": url}})
-            messages = [*messages[:-1], {"role": "user", "content": parts}]
+        maximum = job.input_json["maxTokens"]
         session.commit()
     try:
         response = await complete_qwen(key, snapshot["workspaceId"], snapshot["region"], messages, maximum, settings) if qwen else await complete_text(key, messages, maximum, settings)

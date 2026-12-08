@@ -39,7 +39,7 @@ DECLARE
     v_result_sources jsonb;
 BEGIN
     PERFORM sceneturn.require_gateway_access();
-    SELECT * INTO v_project FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_actor_id::text;
+    SELECT * INTO v_project FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_actor_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
@@ -98,7 +98,7 @@ DECLARE
     v_job jsonb;
 BEGIN
     PERFORM sceneturn.require_gateway_access();
-    PERFORM 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text;
+    PERFORM 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
@@ -152,7 +152,14 @@ BEGIN
         OR coalesce(p_frozen_input ->> 'maxTokens', '') !~ '^[0-9]{1,5}$'
         OR (p_frozen_input - ARRAY['inputCompositionVersion','sourcePrompt','prompt','inputs','outputNodeId',
             'request','messages','maxTokens','maxAttempts','promptVersion','inputTokenUpperBound','providerRevision','price',
-            'reviewInputDigest','videoPromptAssets','videoPromptSeconds','imagePromptKind','inlineImageRewrite','inlineVideoRewrite']) <> '{}'::jsonb
+            'reviewInputDigest','videoPromptAssets','videoPromptSeconds','imagePromptKind','inlineImageRewrite','inlineVideoRewrite',
+            'visionInputVersion','imagePromptAssets','imageReferences','visionTokenAllowance']) <> '{}'::jsonb
+        OR ((p_frozen_input ? 'visionInputVersion') AND (p_task NOT IN ('image_prompt','video_prompt')
+            OR (p_frozen_input -> 'visionInputVersion') IS DISTINCT FROM '1'::jsonb))
+        OR ((p_frozen_input ? 'imageReferences') IS DISTINCT FROM (p_frozen_input ? 'visionTokenAllowance'))
+        OR ((p_frozen_input ? 'imageReferences') AND (NOT p_frozen_input ? 'visionInputVersion'
+            OR jsonb_typeof(p_frozen_input -> 'imageReferences') IS DISTINCT FROM 'array'
+            OR coalesce(p_frozen_input ->> 'visionTokenAllowance','') !~ '^[1-9][0-9]{3,4}$'))
         OR ((p_frozen_input ? 'videoPromptSeconds') AND (
             p_task <> 'video_prompt' OR jsonb_typeof(p_frozen_input -> 'videoPromptSeconds') IS DISTINCT FROM 'number'
             OR (p_frozen_input ->> 'videoPromptSeconds') !~ '^([1-9]|[12][0-9]|30)$'))
@@ -179,13 +186,22 @@ BEGIN
     END IF;
     v_max_tokens := (p_frozen_input ->> 'maxTokens')::integer;
     v_input_upper := octet_length(p_frozen_input #>> '{messages,0,content}') + octet_length(p_frozen_input #>> '{messages,1,content}') + 1024;
+    IF p_frozen_input ? 'imageReferences' THEN
+        IF jsonb_array_length(p_frozen_input -> 'imageReferences') NOT BETWEEN 1 AND 10 OR
+            (p_frozen_input ->> 'visionTokenAllowance')::integer NOT BETWEEN
+                1024 * jsonb_array_length(p_frozen_input -> 'imageReferences') AND
+                2048 * jsonb_array_length(p_frozen_input -> 'imageReferences') THEN
+            RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_REQUEST_INVALID';
+        END IF;
+        v_input_upper := v_input_upper + (p_frozen_input ->> 'visionTokenAllowance')::integer;
+    END IF;
     IF v_max_tokens NOT BETWEEN 64 AND 32768 OR v_input_upper > 250000 THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_OUTPUT_LIMIT';
     END IF;
     v_reserved := 2 * v_input_upper + 8 * v_max_tokens;
     PERFORM pg_advisory_xact_lock(8314610783521762916);
     v_now := extract(epoch FROM clock_timestamp());
-    SELECT * INTO v_project FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_actor_id::text FOR UPDATE;
+    SELECT * INTO v_project FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_actor_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL FOR UPDATE;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
@@ -268,7 +284,7 @@ DECLARE
 BEGIN
     PERFORM sceneturn.require_gateway_access();
     SELECT to_jsonb(job) INTO v_job FROM sceneturn.text_generations AS job
-        JOIN sceneturn.projects AS project ON project.id = job.project_id AND project.owner_id = job.owner_id
+        JOIN sceneturn.projects AS project ON project.id = job.project_id AND project.owner_id = job.owner_id AND project.data_json #>> '{metadata,deletedAt}' IS NULL
         WHERE job.id = p_job_id::text AND job.owner_id = p_owner_id::text;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'TEXT_GENERATION_NOT_FOUND';
@@ -281,7 +297,7 @@ CREATE OR REPLACE FUNCTION public.sceneturn_text_list(p_owner_id uuid, p_project
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     PERFORM sceneturn.require_gateway_access();
-    IF NOT EXISTS (SELECT 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text) THEN
+    IF NOT EXISTS (SELECT 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL) THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
     RETURN coalesce((SELECT jsonb_agg(to_jsonb(job) ORDER BY job.created_at DESC, job.id)
@@ -293,7 +309,7 @@ CREATE OR REPLACE FUNCTION public.sceneturn_text_usage(p_owner_id uuid, p_projec
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     PERFORM sceneturn.require_gateway_access();
-    IF NOT EXISTS (SELECT 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text) THEN
+    IF NOT EXISTS (SELECT 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL) THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
     RETURN (SELECT jsonb_build_object('billingPolicyConfigured', false, 'currency', 'CNY', 'costUnit', 'microYuan',
@@ -620,7 +636,7 @@ BEGIN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'TEXT_NOT_READY';
     END IF;
     IF v_job.applied_revision IS NULL THEN
-        SELECT * INTO v_project FROM sceneturn.projects WHERE id = v_job.project_id AND owner_id = v_job.owner_id FOR UPDATE;
+        SELECT * INTO v_project FROM sceneturn.projects WHERE id = v_job.project_id AND owner_id = v_job.owner_id AND data_json #>> '{metadata,deletedAt}' IS NULL FOR UPDATE;
         IF v_project.revision IS DISTINCT FROM p_expected_revision THEN
             RAISE SQLSTATE 'PT409' USING MESSAGE = 'PROJECT_REVISION_CONFLICT';
         END IF;

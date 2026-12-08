@@ -29,10 +29,12 @@ from app.services.generation import _canvas_composition_snapshot, _compose_promp
 from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, text_output_node, video_prompt_mode
 from app.services.prompts.text import (
     CHARACTER_SHEET_PROMPT_VERSION, LEGACY_PROFESSIONAL_PROMPT_VERSION, PROMPT_VERSION,
-    STRUCTURED_VIDEO_VERSIONS, TIMED_SHOTS_VERSION, text_prompt_version,
+    PER_SECOND_VIDEO_VERSION, STRUCTURED_VIDEO_VERSIONS, TIMED_SHOTS_VERSION, text_prompt_version,
 )
 from app.services.text_generation import _format_result, parse_text_result, text_instruction
 from app.services.text_provider import MODEL, RESULTS, Usage, cost_micros, current_price
+from app.services.text_vision import rewrite_image_ids
+from app.services.wan import MAX_REFERENCE_IMAGES
 from smoke_text import verify_text_budget
 
 
@@ -59,6 +61,13 @@ PROFESSIONAL_SYSTEM_DIGESTS = {
 MATERIAL_PREVIEW_VERSION = "sceneturn-text-2026-12-03-material-skills"
 PREVIOUS_CHARACTER_SHEET_VERSION = "sceneturn-text-2026-12-04-character-sheet-age"
 VIDEO_SKIN_VERSION = "sceneturn-text-2026-12-04-sd25-skin"
+PER_SECOND_VIDEO_SYSTEM_DIGESTS = {
+    "text": "d5b9da40c7dcd575ea1623088a1f11c70527582adce7ec01d1558fd7511eb66b",
+    "frames": "11f672578bddada426a38d0fc3732101ac3acfa928d3a11390e78a44b7312040",
+    "reference": "c245fc47237f93e6055a8e559ec4c40a510b61e58d2b699c5dcffe32e39879da",
+    "edit": "ba8ec2f9968927df6f92708436a9b197cbb91c4a9fffa3d96fdb78dab745f2b4",
+    "extend": "c9af25ea83387c783692177d0490b3672fd4c26382db3fd41543fb96a8851e96",
+}
 TIMED_SHOTS_SYSTEM_DIGESTS = {
     "text": "3c0ed5d82a8cb619c5ee9b3755a06d6f607c3f3738d02bae84e6ac93f049546b",
     "frames": "c26393adef3fd0b3c5b6cee12252f279762ad696a487023635f6d646593a3b6d",
@@ -168,6 +177,8 @@ def verify_text_prompt_contract(task: str, frozen: dict, source: dict | None = N
             raise ValueError("验收当前文本任务需要冻结版本的来源节点")
         request = frozen["request"]
         reference_count = sum(item["type"] == "image" for item in frozen["inputs"])
+        if task == "video_prompt" and frozen.get("visionInputVersion") == 1:
+            reference_count = len(frozen.get("imageReferences", []))
         if version != MATERIAL_PREVIEW_VERSION:
             user_content = model_input(request, source, frozen, len(frozen.get("imageReferences", [])),
                                        apply_current_material_guidance=version in {*STRUCTURED_VIDEO_VERSIONS, VIDEO_SKIN_VERSION, CHARACTER_SHEET_PROMPT_VERSION},
@@ -176,8 +187,9 @@ def verify_text_prompt_contract(task: str, frozen: dict, source: dict | None = N
             system_digest = hashlib.sha256(instruction.encode()).hexdigest()
             if version == current_version:
                 instruction = text_instruction(task, source, request["prompt"], reference_count, video_prompt_mode(request))
-            elif version in {VIDEO_SKIN_VERSION, TIMED_SHOTS_VERSION} and task == "video_prompt":
-                digests = TIMED_SHOTS_SYSTEM_DIGESTS if version == TIMED_SHOTS_VERSION else VIDEO_SKIN_SYSTEM_DIGESTS
+            elif version in {VIDEO_SKIN_VERSION, TIMED_SHOTS_VERSION, PER_SECOND_VIDEO_VERSION} and task == "video_prompt":
+                digests = {VIDEO_SKIN_VERSION: VIDEO_SKIN_SYSTEM_DIGESTS, TIMED_SHOTS_VERSION: TIMED_SHOTS_SYSTEM_DIGESTS,
+                           PER_SECOND_VIDEO_VERSION: PER_SECOND_VIDEO_SYSTEM_DIGESTS}[version]
                 if system_digest != digests[video_prompt_mode(request)]:
                     raise ValueError("视频提示词与该模式的历史规则不一致")
             elif version == PREVIOUS_CHARACTER_SHEET_VERSION and current_version == CHARACTER_SHEET_PROMPT_VERSION:
@@ -336,6 +348,10 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
                     **composition_options(request),
                 )
                 freeze_prompt_review(request, source, composition, structured_video=job.input_json["promptVersion"] in STRUCTURED_VIDEO_VERSIONS)
+                if job.input_json.get("visionInputVersion") == 1:
+                    identifiers = rewrite_image_ids(request, composition, MAX_REFERENCE_IMAGES)
+                    if identifiers != [item["assetId"] for item in job.input_json.get("imageReferences", [])]:
+                        raise ValueError("真实画布选择的参考图与模型附件的编号或顺序不一致")
                 if source_digest != job.source_digest or any(job.input_json.get(key) != value for key, value in composition.items()):
                     raise ValueError("真实历史画布重组的素材、提示词或来源摘要与冻结输入不一致")
             else:
