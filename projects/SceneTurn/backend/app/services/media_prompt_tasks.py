@@ -5,6 +5,7 @@ from app.services.canvas_video_inputs import prompt_assets, requested_media
 from app.services.generation import COMPOSER_REFERENCE, media_prompt_applied_context
 from app.services.prompt_body_validation import check_source_references
 from app.services.prompt_review import review_input_digest
+from app.services.prompts.text import STRUCTURED_VIDEO_VERSIONS, VIDEO_PROMPT_VERSION
 
 
 MEDIA_PROMPT_TASKS = {"image_prompt", "video_prompt"}
@@ -69,7 +70,7 @@ def freeze_prompt_review(payload: dict, source: dict, composition: dict, *, stru
     check_source_references(payload["prompt"], assets)
 
 
-def model_input(payload: dict, source: dict, composition: dict, image_count: int, *, apply_current_material_guidance: bool = True, structured_video: bool = True) -> str:
+def model_input(payload: dict, source: dict, composition: dict, image_count: int, *, apply_current_material_guidance: bool = True, video_version: str = VIDEO_PROMPT_VERSION) -> str:
     if payload["task"] == "translate":
         return payload["prompt"]
     if payload["task"] not in MEDIA_PROMPT_TASKS:
@@ -115,11 +116,15 @@ def model_input(payload: dict, source: dict, composition: dict, image_count: int
         if apply_current_material_guidance and image_count == 0 and metadata.get("dramaTask") == "characterImage":
             instructions.append("本次肤色以文字为依据：已明确指定的颜色保留在对应部位，未给出肤色时只写可见的皮肤表面、纹理与反光。")
     if payload["task"] == "video_prompt":
+        structured_video = video_version in STRUCTURED_VIDEO_VERSIONS
         duration = source.get("metadata", {}).get("seconds")
         if structured_video:
             duration = composition.get("videoPromptSeconds", duration)
         if str(duration).isdigit() and 1 <= int(duration) <= 30:
-            instructions.append(f"当前画布中本段时长为 {duration} 秒，供安排动作密度。")
+            if video_version == VIDEO_PROMPT_VERSION:
+                instructions.append(f"当前画布中本段时长为 {duration} 秒。shots 须有 {duration} 项，每项只覆盖一秒，最后一项为 {int(duration)-1}–{duration} 秒。")
+            else:
+                instructions.append(f"当前画布中本段时长为 {duration} 秒，供安排动作密度。")
         if apply_current_material_guidance:
             bindings = [f"{item['reference']}作为{item['role']}。" for item in references if item.get("role") in {"首帧", "尾帧"}]
             if bindings:

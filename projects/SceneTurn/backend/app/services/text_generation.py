@@ -24,8 +24,8 @@ from app.services.prompt_body_validation import media_prompt_error
 from app.services.prompt_review import apply_reviewed_prompt
 from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest
 from app.services.projects import get_operation, iso_timestamp, lock_write, record_project_version, require_project, require_revision, save_operation
-from app.services.prompts.text import VIDEO_PROMPT_VERSION, text_prompt_version
-from app.services.video_prompt_result import VideoPromptResult
+from app.services.prompts.text import STRUCTURED_VIDEO_VERSIONS, VIDEO_PROMPT_VERSION, text_prompt_version
+from app.services.video_prompt_result import TimedVideoPromptResult, VideoPromptResult
 from app.services.text_provider import RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
 from app.services.providers import freeze_selection, frozen_key, profile, project_defaults
 from app.services.qwen import complete_qwen, endpoint as qwen_endpoint, request_body as qwen_request_body
@@ -304,8 +304,10 @@ def _format_result(task: str, parsed: dict) -> str:
 
 def parse_text_result(task: str, source_prompt: str, raw: str, composition: dict) -> tuple[dict | None, str | None, tuple[str, str] | None]:
     try:
-        if task == "video_prompt" and composition.get("promptVersion") == VIDEO_PROMPT_VERSION:
-            video = VideoPromptResult.model_validate_json(raw)
+        version = composition.get("promptVersion")
+        if task == "video_prompt" and version in STRUCTURED_VIDEO_VERSIONS:
+            schema = VideoPromptResult if version == VIDEO_PROMPT_VERSION else TimedVideoPromptResult
+            video = schema.model_validate_json(raw)
             duration = composition.get("videoPromptSeconds")
             if duration is not None and video.shots[-1].end != duration:
                 return None, None, ("VIDEO_PROMPT_DURATION_CHANGED", "镜头时间段须覆盖画布指定的完整时长")

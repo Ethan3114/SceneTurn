@@ -1,6 +1,8 @@
 PROMPT_VERSION = "sceneturn-text-2026-12-03-creative-skills"
 CHARACTER_SHEET_PROMPT_VERSION = "sceneturn-text-2026-12-04-character-skin"
-VIDEO_PROMPT_VERSION = "sceneturn-video-2026-12-08-structured-shots"
+TIMED_SHOTS_VERSION = "sceneturn-video-2026-12-08-structured-shots"
+VIDEO_PROMPT_VERSION = "sceneturn-video-2026-12-08-per-second"
+STRUCTURED_VIDEO_VERSIONS = frozenset({TIMED_SHOTS_VERSION, VIDEO_PROMPT_VERSION})
 LEGACY_PROFESSIONAL_PROMPT_VERSION = "openfmv-text-2026-11-13-professional"
 
 

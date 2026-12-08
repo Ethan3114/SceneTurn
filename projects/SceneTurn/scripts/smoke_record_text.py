@@ -27,7 +27,10 @@ from app.core.config import sqlite_database_path
 from app.models import Asset, Canvas, Generation, Operation, Project, ProjectVersion, TextGeneration, TextUsageLedger, User
 from app.services.generation import _canvas_composition_snapshot, _compose_prompt, _historical_result_sources, _node_metadata, _resource_input, digest
 from app.services.media_prompt_tasks import composition_options, freeze_prompt_review, model_input, text_output_node, video_prompt_mode
-from app.services.prompts.text import CHARACTER_SHEET_PROMPT_VERSION, LEGACY_PROFESSIONAL_PROMPT_VERSION, PROMPT_VERSION, VIDEO_PROMPT_VERSION, text_prompt_version
+from app.services.prompts.text import (
+    CHARACTER_SHEET_PROMPT_VERSION, LEGACY_PROFESSIONAL_PROMPT_VERSION, PROMPT_VERSION,
+    STRUCTURED_VIDEO_VERSIONS, TIMED_SHOTS_VERSION, text_prompt_version,
+)
 from app.services.text_generation import _format_result, parse_text_result, text_instruction
 from app.services.text_provider import MODEL, RESULTS, Usage, cost_micros, current_price
 from smoke_text import verify_text_budget
@@ -56,6 +59,13 @@ PROFESSIONAL_SYSTEM_DIGESTS = {
 MATERIAL_PREVIEW_VERSION = "sceneturn-text-2026-12-03-material-skills"
 PREVIOUS_CHARACTER_SHEET_VERSION = "sceneturn-text-2026-12-04-character-sheet-age"
 VIDEO_SKIN_VERSION = "sceneturn-text-2026-12-04-sd25-skin"
+TIMED_SHOTS_SYSTEM_DIGESTS = {
+    "text": "3c0ed5d82a8cb619c5ee9b3755a06d6f607c3f3738d02bae84e6ac93f049546b",
+    "frames": "c26393adef3fd0b3c5b6cee12252f279762ad696a487023635f6d646593a3b6d",
+    "reference": "a36dbeb3b43992241d056c3a9ceff6c3d70f4cbf7629e1daaa06a53c8d1f3aa6",
+    "edit": "45fe39b644a51ba9a0ed96bd9ebc62eeff857246eb6f8a034dcde385d114e786",
+    "extend": "370e1ae96b6a6b03561002f0293fd3ff130ebdcc3c8fe91a7b5b80f6fe26fa49",
+}
 VIDEO_SKIN_SYSTEM_DIGESTS = {
     "text": "0442c3d9d414524e859597020bc2a56d3a7338b48c7afe5c55460b1c111cfeb2",
     "frames": "de6a2e560ab7219942099070d952377db0f87ffd1e7df9e857a49ccee9deb086",
@@ -64,7 +74,7 @@ VIDEO_SKIN_SYSTEM_DIGESTS = {
     "extend": "87f799f6df90aa263464a36411c8afd86444ac5d8b63eb3edcf5cc5cc86c4e3c",
 }
 CANVAS_PROMPT_VERSIONS = {PROMPT_VERSION, CHARACTER_SHEET_PROMPT_VERSION, PREVIOUS_CHARACTER_SHEET_VERSION,
-                          VIDEO_PROMPT_VERSION, VIDEO_SKIN_VERSION, MATERIAL_PREVIEW_VERSION}
+                          *STRUCTURED_VIDEO_VERSIONS, VIDEO_SKIN_VERSION, MATERIAL_PREVIEW_VERSION}
 MATERIAL_PREVIEW_SYSTEM_DIGESTS = {
     "image_prompt": "cb2a27f1769628380eff433d1172085d64115de80543da17a8e893e452f678c1",
     "video_prompt": "2463368322c7576aa3eb2104be4623b89b3a001ce62df72fec2ce44d38dd3021",
@@ -160,14 +170,15 @@ def verify_text_prompt_contract(task: str, frozen: dict, source: dict | None = N
         reference_count = sum(item["type"] == "image" for item in frozen["inputs"])
         if version != MATERIAL_PREVIEW_VERSION:
             user_content = model_input(request, source, frozen, len(frozen.get("imageReferences", [])),
-                                       apply_current_material_guidance=version in {VIDEO_PROMPT_VERSION, VIDEO_SKIN_VERSION, CHARACTER_SHEET_PROMPT_VERSION},
-                                       structured_video=version == VIDEO_PROMPT_VERSION)
+                                       apply_current_material_guidance=version in {*STRUCTURED_VIDEO_VERSIONS, VIDEO_SKIN_VERSION, CHARACTER_SHEET_PROMPT_VERSION},
+                                       video_version=version)
             current_version = text_prompt_version(task, source)
             system_digest = hashlib.sha256(instruction.encode()).hexdigest()
             if version == current_version:
                 instruction = text_instruction(task, source, request["prompt"], reference_count, video_prompt_mode(request))
-            elif version == VIDEO_SKIN_VERSION and task == "video_prompt":
-                if system_digest != VIDEO_SKIN_SYSTEM_DIGESTS[video_prompt_mode(request)]:
+            elif version in {VIDEO_SKIN_VERSION, TIMED_SHOTS_VERSION} and task == "video_prompt":
+                digests = TIMED_SHOTS_SYSTEM_DIGESTS if version == TIMED_SHOTS_VERSION else VIDEO_SKIN_SYSTEM_DIGESTS
+                if system_digest != digests[video_prompt_mode(request)]:
                     raise ValueError("视频提示词与该模式的历史规则不一致")
             elif version == PREVIOUS_CHARACTER_SHEET_VERSION and current_version == CHARACTER_SHEET_PROMPT_VERSION:
                 if system_digest != CHARACTER_AGE_SYSTEM_DIGESTS[(task, min(reference_count, 2))]:
@@ -324,7 +335,7 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
                     historical_sources=_historical_result_sources(session, project, job.scene_id, frozen_canvas["nodes"]),
                     **composition_options(request),
                 )
-                freeze_prompt_review(request, source, composition, structured_video=job.input_json["promptVersion"] == VIDEO_PROMPT_VERSION)
+                freeze_prompt_review(request, source, composition, structured_video=job.input_json["promptVersion"] in STRUCTURED_VIDEO_VERSIONS)
                 if source_digest != job.source_digest or any(job.input_json.get(key) != value for key, value in composition.items()):
                     raise ValueError("真实历史画布重组的素材、提示词或来源摘要与冻结输入不一致")
             else:
@@ -333,7 +344,7 @@ def verify_text_data(data_directory: Path, task_id: str) -> tuple[dict, dict[str
                 recompose_history(session, job, frozen_canvas)
             try:
                 parsed = RESULTS[job.task].model_validate(job.result_json).model_dump()
-                if job.task == "video_prompt" and job.input_json["promptVersion"] == VIDEO_PROMPT_VERSION:
+                if job.task == "video_prompt" and job.input_json["promptVersion"] in STRUCTURED_VIDEO_VERSIONS:
                     rendered, body, error = parse_text_result(job.task, job.input_json["sourcePrompt"], job.partial_text, job.input_json)
                     if error:
                         raise ValueError(error[1])

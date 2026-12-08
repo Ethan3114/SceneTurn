@@ -19,7 +19,7 @@ class VideoShot(BaseModel):
     sound: Prose = ""
 
 
-class VideoPromptResult(BaseModel):
+class TimedVideoPromptResult(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     assets: Prose = ""
@@ -56,6 +56,17 @@ class VideoPromptResult(BaseModel):
         if self.sound:
             sections.append(f"【全片声音】\n{self.sound}")
         return "\n\n".join(sections)
+
+
+class VideoPromptResult(TimedVideoPromptResult):
+    shots: list[VideoShot] = Field(min_length=1, description="每项覆盖一秒，按 0–1、1–2 秒依次写到片段结束。")
+
+    @model_validator(mode="after")
+    def one_entry_per_second(self):
+        for second, shot in enumerate(self.shots):
+            if shot.start != second or shot.end != second + 1:
+                raise ValueError("视频提示词每秒须独立写出机位和动作")
+        return self
 
 
 def format_seconds(value: float) -> str:
