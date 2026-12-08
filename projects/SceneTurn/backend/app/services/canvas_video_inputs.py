@@ -13,7 +13,7 @@ from sqlalchemy import select
 from app.core.errors import AppError
 from app.models import Asset, Generation
 from app.services.media import probe_media, resolve_asset_path
-from app.services.wan import MAX_REFERENCE_IMAGES, VIDEO_INPUT_MODES
+from app.services.wan import HAPPYWAN, MAX_REFERENCE_IMAGES, MODEL, VIDEO_INPUT_MODES
 
 
 FRAME_TYPES = {"image/jpeg", "image/png", "image/bmp", "image/webp"}
@@ -125,9 +125,10 @@ def _legacy_reference_video(session, asset, settings, workspace_id):
     return url, duration
 
 
-def _local_reference_video(asset, settings):
-    if asset.mime_type != "video/mp4" or not 0 < asset.bytes <= 100 * 1024 * 1024:
-        raise AppError(422, "VIDEO_REFERENCE_FORMAT_INVALID", "参考视频须使用不超过100MB的项目内MP4文件")
+def _local_reference_video(asset, settings, model=MODEL):
+    max_mb = 200 if model == HAPPYWAN else 100
+    if asset.mime_type != "video/mp4" or not 0 < asset.bytes <= max_mb * 1024 * 1024:
+        raise AppError(422, "VIDEO_REFERENCE_FORMAT_INVALID", f"参考视频须使用不超过{max_mb}MB的项目内MP4文件")
     try:
         path = resolve_asset_path(settings, asset.relpath)
         with path.open("rb") as stream:
@@ -143,15 +144,20 @@ def _local_reference_video(asset, settings):
         raise AppError(422, "VIDEO_REFERENCE_FORMAT_INVALID", "参考须使用包含视频画面的MP4文件")
     shorter, longer = sorted((video.width, video.height))
     rate = Fraction(video.avg_frame_rate) if not video.avg_frame_rate.endswith("/0") else 0
+    if model == HAPPYWAN:
+        if (not 24 <= rate <= 60 or video.codec_name not in {"h264", "hevc"}
+                or any(stream.codec_name not in {"aac", "mp3"} for stream in probe.streams if stream.codec_type == "audio")):
+            raise AppError(422, "VIDEO_REFERENCE_FORMAT_INVALID", "HappyWan 的 MP4 参考视频须为 H.264 或 H.265 编码、24至60帧；音轨支持 AAC 或 MP3")
     if shorter < 240 or longer > 4096 or longer > shorter * 8 or rate < 16:
         raise AppError(422, "VIDEO_REFERENCE_FORMAT_INVALID", "参考视频的边长须在240至4096像素内，比例不大于8:1，帧率至少16")
     exact_duration = max(probe.format.duration or 0, video.duration or 0)
-    if not 1 <= exact_duration <= 15:
-        raise AppError(422, "VIDEO_REFERENCE_DURATION_INVALID", "参考视频须为1至15秒")
+    min_seconds, max_seconds = (2, 45) if model == HAPPYWAN else (1, 15)
+    if not min_seconds <= exact_duration <= max_seconds:
+        raise AppError(422, "VIDEO_REFERENCE_DURATION_INVALID", f"参考视频须为{min_seconds}至{max_seconds}秒")
     return path, math.ceil(exact_duration * 1000)
 
 
-def freeze_media(session, project, resources, requested, output_duration, workspace_id, settings, *, legacy_receipt=False):
+def freeze_media(session, project, resources, requested, output_duration, workspace_id, settings, *, legacy_receipt=False, model=MODEL):
     by_node = {item["nodeId"]: item for item in resources}
     frozen = []
     for media_type, node_id in requested:
@@ -169,9 +175,9 @@ def freeze_media(session, project, resources, requested, output_duration, worksp
                 url, duration = _legacy_reference_video(session, asset, settings, workspace_id)
                 item["receiptSha256"] = hashlib.sha256(url.encode()).hexdigest()
             else:
-                _, duration = _local_reference_video(asset, settings)
+                _, duration = _local_reference_video(asset, settings, model)
             item["durationMs"] = duration
-            if math.ceil(duration / 1000) + output_duration > 30:
+            if model != HAPPYWAN and math.ceil(duration / 1000) + output_duration > 30:
                 raise AppError(422, "VIDEO_REFERENCE_DURATION_INVALID", "参考与输出视频的总时长不得超过30秒")
         frozen.append(item)
     return frozen
@@ -190,7 +196,7 @@ def media_payload(session, generation, settings):
                     raise AppError(409, "VIDEO_MEDIA_INPUT_CHANGED", "原视频回执已经变化，请重新确认")
                 source = {"url": url}
             else:
-                path, duration = _local_reference_video(asset, settings)
+                path, duration = _local_reference_video(asset, settings, generation.input_json.get("model", MODEL))
                 source = {"path": path}
             if duration != item["durationMs"]:
                 raise AppError(409, "VIDEO_MEDIA_INPUT_CHANGED", "原视频的时长已经变化，请重新确认")

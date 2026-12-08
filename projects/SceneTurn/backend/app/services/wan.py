@@ -12,13 +12,21 @@ from app.core.errors import AppError
 
 
 MODEL = "wan3.0-video"
+HAPPYWAN = "happywan"
 REGION = "cn-beijing"
 PRICE_VERSION = "wan3.0-video-cn-beijing-2026-11-12-list"
+HAPPYWAN_PRICE_VERSION = "happywan-cn-beijing-2026-12-07-list"
 PRICES = {"480P": 30, "720P": 60, "1080P": 120}
 MAX_REFERENCE_IMAGES = 10
 VIDEO_INPUT_MODES = ("reference", "edit", "extend")
 UPLOAD_POLICY_URL = "https://dashscope.aliyuncs.com/api/v1/uploads"
 UPLOAD_BUCKET = re.compile(r"dashscope-file-[a-z0-9-]+\.oss-cn-beijing\.aliyuncs\.com")
+PUBLIC_ERROR_CODES = {
+    "InvalidApiKey", "invalid_api_key", "AccessDenied", "access_denied", "Arrearage", "ModelNotFound", "NotFound",
+    "Throttling", "Throttling.RateQuota", "Throttling.AllocationQuota", "insufficient_quota", "InvalidParameter",
+    "InvalidParameter.DataInspection", "DataInspectionFailed", "InputDataInspectionFailed", "OutputDataInspectionFailed",
+    "InvalidURL", "InvalidFile", "AllocationQuota.FreeTierOnly", "InternalError", "ServiceUnavailable",
+}
 TaskStatus = Literal["PENDING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"]
 
 
@@ -49,6 +57,21 @@ class WanResponse(BaseModel):
     output: WanOutput
     request_id: str = Field(min_length=1, max_length=200)
     usage: WanUsage | None = None
+
+
+class WanErrorResponse(BaseModel):
+    code: str
+
+
+def rejection_message(response: httpx.Response) -> str:
+    try:
+        code = WanErrorResponse.model_validate_json(response.content).code
+    except ValidationError:
+        code = ""
+    status = f"HTTP {response.status_code}"
+    if code in PUBLIC_ERROR_CODES:
+        status += f"，{code}"
+    return f"阿里云拒绝了视频请求（{status}），请检查模型权限、账号额度与输入参数"
 
 
 class WanUploadPolicy(BaseModel):
@@ -91,8 +114,9 @@ def prices_view() -> dict:
 
 
 def video_request(frozen_input: dict) -> dict:
-    if frozen_input["model"] != MODEL:
-        raise AppError(422, "WAN_MODEL_UNSUPPORTED", "本阶段只支持wan3.0-video")
+    model = frozen_input["model"]
+    if model not in {MODEL, HAPPYWAN}:
+        raise AppError(422, "WAN_MODEL_UNSUPPORTED", "未接入这个百炼视频模型")
     mode = frozen_input.get("videoInputMode")
     media = frozen_input.get("media", [])
     kinds = [item["type"] for item in media]
@@ -113,28 +137,42 @@ def video_request(frozen_input: dict) -> dict:
         instructions["reference"] = f"以{reference_subject}为参考生成画面。"
     use_composer_prompt = frozen_input.get("reviewedPromptTaskId") or "authorizedCents" in frozen_input.get("request", {})
     prompt = frozen_input["prompt"] if use_composer_prompt else instructions.get(mode, "") + frozen_input["prompt"]
-    payload = {"model": MODEL, "input": {"prompt": prompt},
+    if model == HAPPYWAN and media:
+        prompt = re.sub(r"@图片([1-9][0-9]*)", r"图\1", prompt)
+        prompt = re.sub(r"@视频([1-9][0-9]*)", r"视频\1", prompt)
+    payload = {"model": model, "input": {"prompt": prompt},
         "parameters": {"resolution": frozen_input["resolution"], "duration": frozen_input["duration"],
             "ratio": frozen_input.get("ratio", "16:9"), "audio": bool(frozen_input.get("audio", True)),
-            "prompt_extend": bool(frozen_input.get("promptExtend", False)), "watermark": False}}
+            "watermark": False}}
+    if model == HAPPYWAN:
+        if mode == "extend" and kinds != ["reference_video"]:
+            raise AppError(422, "WAN_MEDIA_INVALID", "HappyWan 延长视频只接受原视频")
+        if mode in {"edit", "extend"} and payload["parameters"]["ratio"] != "adaptive":
+            raise AppError(422, "MODEL_VIDEO_RATIO_ADAPTIVE_REQUIRED", "HappyWan 编辑或延长视频须使用自适应画幅")
+        payload["parameters"]["reference_task_type"] = mode or "auto"
+        if mode == "edit":
+            payload["parameters"]["duration"] = -1
+    else:
+        payload["parameters"]["prompt_extend"] = bool(frozen_input.get("promptExtend", False))
     if media:
         payload["input"]["media"] = media
     return payload
 
 
 class WanClient:
-    def __init__(self, settings: Settings, workspace_id: str, api_key: str, region: str = REGION):
+    def __init__(self, settings: Settings, workspace_id: str, api_key: str, region: str = REGION, model: str = MODEL):
         if not api_key:
             raise AppError(503, "WAN_NOT_CONFIGURED", "请先保存阿里云业务空间和API Key")
         self.base_url = endpoint(workspace_id, region)
         self.api_key = api_key
+        self.model = model
         self.timeout = settings.request_timeout
         self.submit_timeout = httpx.Timeout(self.timeout, write=settings.wan_submit_timeout, read=settings.wan_submit_timeout)
 
     async def upload_reference_video(self, path: Path) -> str:
         try:
             async with httpx.AsyncClient(timeout=self.submit_timeout, trust_env=False, follow_redirects=False) as client:
-                reply = await client.get(UPLOAD_POLICY_URL, params={"action": "getPolicy", "model": MODEL},
+                reply = await client.get(UPLOAD_POLICY_URL, params={"action": "getPolicy", "model": self.model},
                     headers={"Authorization": f"Bearer {self.api_key}"})
                 if reply.status_code != 200:
                     raise WanFailure("WAN_REFERENCE_UPLOAD_DENIED", "百炼未授权临时上传，请检查业务空间和模型权限")
@@ -166,6 +204,8 @@ class WanClient:
             raise WanFailure("WAN_REFERENCE_UPLOAD_INTERRUPTED", "原视频临时上传中断，请重新准备生成") from failure
 
     async def submit(self, frozen_input: dict) -> WanResponse:
+        if frozen_input["model"] != self.model:
+            raise WanFailure("WAN_CONFIGURATION_CHANGED", "已确认的模型与本次连接不一致")
         payload = video_request(frozen_input)
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -184,7 +224,7 @@ class WanClient:
             except httpx.TransportError as exc:
                 raise WanFailure("WAN_SUBMISSION_UNKNOWN", f"提交连接中断（{type(exc).__name__}），原任务状态待核实，费用预留继续保留", True) from exc
         if 400 <= response.status_code < 500 and response.status_code != 408:
-            raise WanFailure("WAN_SUBMISSION_REJECTED", "阿里云拒绝了生成请求，请检查Key、模型权限和输入参数")
+            raise WanFailure("WAN_SUBMISSION_REJECTED", rejection_message(response))
         if response.status_code >= 300:
             raise WanFailure("WAN_SUBMISSION_UNKNOWN", "供应商未返回明确的提交结果，费用预留继续保留", True)
         try:

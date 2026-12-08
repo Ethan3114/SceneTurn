@@ -23,6 +23,7 @@ const modelSchema = z.object({
       pixelThreshold: z.number().int().positive(), standardMicros: z.number().int().nonnegative(),
       largeMicros: z.number().int().nonnegative(), referenceMicros: z.number().int().nonnegative(),
     }).optional(),
+    videoPricing: z.object({ centsPerSecond: z.record(z.string(), z.number().int().positive()) }).optional(),
     ratios: z.array(z.string()).optional(), fixedFrameRatioMode: z.literal('adaptive').optional(),
     videoInputModes: z.array(z.enum(['reference', 'edit', 'extend'])).optional(),
     maxReferenceImages: z.number().int().positive().optional(),

@@ -68,7 +68,7 @@ def freeze_prompt_review(payload: dict, source: dict, composition: dict, *, stru
     assets = prompt_assets(requested_media(payload.get("videoPromptInputs") or {}), composition["inputs"])
     composition["videoPromptAssets"] = assets
     seconds = metadata.get("seconds") or (5 if "inlineVideoRewrite" in composition else None)
-    if structured_video and str(seconds).isdigit() and 1 <= int(seconds) <= 30:
+    if structured_video and str(seconds).isdigit() and 1 <= int(seconds) <= 45:
         composition["videoPromptSeconds"] = int(seconds)
     check_source_references(payload["prompt"], assets)
 
@@ -141,7 +141,7 @@ def model_input(payload: dict, source: dict, composition: dict, image_count: int
         duration = source.get("metadata", {}).get("seconds")
         if structured_video:
             duration = composition.get("videoPromptSeconds", duration)
-        if str(duration).isdigit() and 1 <= int(duration) <= 30:
+        if str(duration).isdigit() and 1 <= int(duration) <= (45 if "videoPromptSeconds" in composition else 30):
             if video_version in PER_SECOND_VIDEO_VERSIONS:
                 instructions.append(f"当前画布中本段时长为 {duration} 秒。shots 须有 {duration} 项，每项只覆盖一秒，最后一项为 {int(duration)-1}–{duration} 秒。")
             else:

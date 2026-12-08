@@ -29,7 +29,7 @@ class VideoGenerationInput(WireModel):
     output_node_id: str | None = Field(default=None, min_length=1, max_length=100)
     clip_id: str | None = Field(default=None, min_length=1, max_length=100)
     prompt: str = Field(max_length=20000)
-    duration: int = Field(default=5, ge=2, le=30, strict=True)
+    duration: int = Field(default=5, ge=2, le=45, strict=True)
     resolution: Literal["480P", "720P", "1080P"] = "720P"
     ratio: Literal["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "adaptive"] | None = None
     first_frame_node_id: str | None = Field(default=None, min_length=1, max_length=100)

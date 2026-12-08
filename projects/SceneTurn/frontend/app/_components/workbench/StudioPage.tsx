@@ -22,7 +22,7 @@ import { AudioLines, ChevronLeft, ChevronRight, Copy, Film, Focus, FolderOpen, G
 import { CanvasProviders } from '@/app/_features/creation-canvas/CanvasProviders';
 import { CanvasImageTaskCard, canvasImageStatus } from '@/app/_features/creation-canvas/CanvasImageTaskCard';
 import { canvasImageSize } from '@/app/_features/creation-canvas/canvas-image-settings';
-import { canvasVideoCharge, canvasVideoRatio, canvasVideoReferenceImageIds, canvasVideoModeSupported, type CanvasVideoSourceMode } from '@/app/_features/creation-canvas/canvas-video-settings';
+import { canvasVideoCharge, canvasVideoDuration, canvasVideoRatio, canvasVideoReferenceImageIds, canvasVideoReferenceImageLimit, canvasVideoModeSupported, followsSourceVideoDuration, type CanvasVideoSourceMode } from '@/app/_features/creation-canvas/canvas-video-settings';
 import { GenerationTaskCard, VideoGenerationReview, taskLabels } from '@/app/_features/creation-canvas/GenerationTaskCard';
 import { isMediaPromptTask, mediaPromptLabel, MediaPromptReview } from '@/app/_features/creation-canvas/MediaPromptReview';
 import type { ReviewedMediaPrompt, VideoPromptInputs } from '@/app/_utils/cloudApi';
@@ -164,7 +164,7 @@ function videoPromptInputs(node: CanvasNodeData, inputs: NodeGenerationInput[], 
   if (mode === 'text') return { videoInputMode: mode };
   return {
     videoInputMode: mode, referenceVideoNodeId: metadata?.referenceVideoNodeId,
-    referenceImageNodeIds: profile?.capabilities.maxReferenceImages ? videoReferenceImageIds(metadata, flattenNodeInputs(inputs)) : undefined,
+    referenceImageNodeIds: canvasVideoReferenceImageLimit(profile, mode) ? videoReferenceImageIds(metadata, flattenNodeInputs(inputs)) : undefined,
   };
 }
 
@@ -212,11 +212,16 @@ function generationInputProblem(node: CanvasNodeData, nodes: CanvasNodeData[], c
   } else if (task.kind === 'video' && (mode === 'reference' || mode === 'edit' || mode === 'extend')) {
     if (!profile?.capabilities.videoInputModes?.includes(mode)) return '请选择支持该视频输入方式的模型。';
     const videoId = node.metadata?.referenceVideoNodeId;
-    const limit = profile.capabilities.maxReferenceImages ?? 0;
+    const limit = canvasVideoReferenceImageLimit(profile, mode);
     const imageIds = limit ? videoReferenceImageIds(node.metadata, linkedMedia) : [];
     if (imageIds.length > limit) return `所选模型最多使用 ${limit} 张参考图，请减少已选图片。`;
-    if ((videoId || mode !== 'reference' || !imageIds.length) && !linkedMedia.some((item) => item.type === 'video' && item.video?.storageKey && item.nodeId === videoId)) {
+    const reference = linkedMedia.find((item) => item.type === 'video' && item.video?.storageKey && item.nodeId === videoId);
+    if ((videoId || mode !== 'reference' || !imageIds.length) && !reference) {
       return mode === 'reference' ? '请选用至少一张参考图或一段参考视频。' : '请连接已保存的视频，并指定原视频。';
+    }
+    if (profile.id === 'happywan' && reference) {
+      const milliseconds = reference.video?.durationMs;
+      if (milliseconds == null || !Number.isFinite(milliseconds) || milliseconds < 2000 || milliseconds > 45000) return 'HappyWan 需要时长为 2 至 45 秒的参考视频。';
     }
     activeVideoMedia.add(videoId);
     imageIds.forEach((id) => activeVideoMedia.add(id));
@@ -867,10 +872,16 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       if (!current) throw new Error('请先读取当前项目。');
       const video = nodeDramaTask(source).id === 'clip';
       const inputs = video ? buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections) : [];
+      const videoProfile = video ? getSelectedModel(source, 'video') : undefined;
+      if (followsSourceVideoDuration(videoProfile?.id, source.metadata?.videoSourceMode)) {
+        const duration = canvasVideoDuration(videoProfile?.id, source.metadata, inputs);
+        if (duration === undefined) throw new Error('请先指定有时长信息的原视频。');
+        if (source.metadata?.seconds !== String(duration)) changeMetadata(source.id, { seconds: String(duration) });
+      }
       const expectedRevision = dirtyRef.current ? await saveCanvas() : current.revision;
       const { textGeneration } = await createTextGeneration(projectId, {
         sceneId, sourceNodeId: source.id, outputNodeId: source.id, task: video ? 'video_prompt' : 'image_prompt', prompt: rawPrompt(source),
-        videoPromptInputs: video ? videoPromptInputs(source, inputs, getSelectedModel(source, 'video')) : undefined,
+        videoPromptInputs: video ? videoPromptInputs(source, inputs, videoProfile) : undefined,
         expectedRevision, operationId: operationId(), modelProfileId: writer.id,
       });
       setTextTasks(current => [textGeneration, ...current.filter(job => job.id !== textGeneration.id)]);
@@ -883,17 +894,19 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       if (!source || ![CanvasNodeType.Text, CanvasNodeType.Video, CanvasNodeType.Config].includes(source.type as CanvasNodeType)) throw new Error('请选择文字、视频或生成节点。');
       if (source.type === CanvasNodeType.Config && nodeDramaTask(source).id !== 'clip') throw new Error('请在生成节点中选择视频片段功能。');
       const selectedModel = getSelectedModel(source, 'video');
+      if (!selectedModel) throw new Error('请在画布选择可用的视频模型。');
       const problem = generationInputProblem(source, displayNodes, canvasRef.current.connections, selectedModel);
       if (problem) throw new Error(problem);
       const metadata = source.metadata;
-      const prompt = rawPrompt(source), duration = Number(metadata?.seconds || 5), resolution = metadata?.vquality || '720P';
+      const inputs = buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections);
+      const duration = canvasVideoDuration(selectedModel.id, metadata, inputs);
+      const prompt = rawPrompt(source), resolution = metadata?.vquality || '720P';
       const ratio = canvasVideoRatio(metadata, selectedModel);
       if (selectedModel && selectedModel.id !== 'wan-3-0' && !selectedModel.available) throw new Error(selectedModel.unavailableReason || '所选视频模型尚未准备');
       const limits = selectedModel?.capabilities;
-      if ((limits?.resolutions && !limits.resolutions.includes(resolution)) || duration < (limits?.minDuration ?? 0) || duration > (limits?.maxDuration ?? Infinity)) {
+      if (duration === undefined || (limits?.resolutions && !limits.resolutions.includes(resolution)) || duration < (limits?.minDuration ?? 0) || duration > (limits?.maxDuration ?? Infinity)) {
         throw new Error('请为所选模型调整清晰度和时长');
       }
-      const inputs = buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections);
       const mediaOptions = videoPromptInputs(source, inputs, selectedModel);
       const settings = { seconds: String(duration), vquality: resolution, videoRatio: ratio };
       if (!reviewed && authorizedCents === undefined) { await draftVideoPrompt(source, settings, mediaOptions); return; }
@@ -1479,7 +1492,9 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   }
   function getSelectedModel(node: CanvasNodeData, kind: 'text' | 'image' | 'video') {
     const available = providerCatalog?.models.filter((item) => item.kind === kind) ?? [];
-    return available.find((item) => item.id === node.metadata?.modelProfileId) ?? available.find((item) => item.id === providerCatalog?.defaults[kind]);
+    const selected = available.find((item) => item.id === node.metadata?.modelProfileId);
+    if (kind === 'video' && nodeDramaTask(node).kind === 'video' && node.metadata?.modelProfileId) return selected;
+    return selected ?? available.find((item) => item.id === providerCatalog?.defaults[kind]);
   }
   function renderConfigPanel(node: CanvasNodeData) {
     const inputs = buildNodeGenerationInputs(node.id, displayNodes, canvas.connections);
@@ -1556,7 +1571,8 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
     const videoSubmissionPending = loadedVideoJobsProject !== projectId || loadedTextJobsProject !== projectId || sceneTasks.some(task =>
       task.sourceNodeId === node.id && (activeVideoStatuses.has(task.status) || task.status === 'submission_unknown' || task.status === 'query_interrupted'));
     const price = selectedProfile && providerCatalog?.connections.find(connection => connection.providerId === selectedProfile.providerId)?.prices[selectedProfile.id];
-    const videoCharge = video ? canvasVideoCharge(selectedProfile, selectedProfile?.id === 'wan-3-0' ? wanRates : price?.centsPerSecond, node.metadata, inputs) : undefined;
+    const videoRates = selectedProfile?.capabilities.videoPricing?.centsPerSecond ?? (selectedProfile?.id === 'wan-3-0' ? wanRates : price?.centsPerSecond);
+    const videoCharge = video ? canvasVideoCharge(selectedProfile, videoRates, node.metadata, inputs) : undefined;
     const updated = updatedVideoQuotes[node.id];
     if (videoCharge?.maxChargeCents !== undefined && updated?.key === videoQuoteKey(node, selectedProfile, inputs)) {
       videoCharge.maxChargeCents = updated.cents;

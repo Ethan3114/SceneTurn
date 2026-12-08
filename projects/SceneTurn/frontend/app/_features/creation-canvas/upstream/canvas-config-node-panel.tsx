@@ -6,7 +6,7 @@ import { canvasImageCharge, canvasImageSize, imageRatioFor } from '../canvas-ima
 import { CanvasFilmControls, PromptPresets } from '../CanvasFilmControls';
 import { CanvasImageSpecs } from '../CanvasImageSpecs';
 import { CanvasPurposeSelect, type CanvasPurposeChoice } from '../CanvasPurposeSelect';
-import { canvasVideoModeOptions, canvasVideoModeSupported, canvasVideoRatio, canvasVideoRatios, canvasVideoReferenceImageIds, videoSourceLabels, type CanvasVideoCharge, type CanvasVideoSourceMode } from '../canvas-video-settings';
+import { canvasVideoModeOptions, canvasVideoModeSupported, canvasVideoRatio, canvasVideoRatios, canvasVideoReferenceImageIds, canvasVideoReferenceImageLimit, followsSourceVideoDuration, videoSourceLabels, type CanvasVideoCharge, type CanvasVideoSourceMode } from '../canvas-video-settings';
 import { nodeDramaTask } from '../drama-tasks';
 import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata } from './canvas';
 import { imagePromptInputs, type NodeGenerationInput } from './canvas-node-generation';
@@ -154,7 +154,7 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
   const singleFrame = activeVideoOption?.id === 'image-to-video';
   const usesMixedVideo = videoMode === 'reference' || videoMode === 'edit' || videoMode === 'extend';
   const supportedVideoMode = canvasVideoModeSupported(videoMode, selectedProfile);
-  const maxReferenceImages = usesMixedVideo && supportedVideoMode ? capabilities?.maxReferenceImages ?? 0 : 0;
+  const maxReferenceImages = usesMixedVideo && supportedVideoMode ? canvasVideoReferenceImageLimit(selectedProfile, videoMode) : 0;
   const linkedImageNodeIds = linkedImages.map((input) => input.nodeId);
   const selectedReferenceImageIds = maxReferenceImages ? canvasVideoReferenceImageIds(node.metadata, linkedImageNodeIds) : [];
   const videoMentionLabels = new Map(selectedReferenceImageIds.map((id, index) => [id, `图${index + 1}`]));
@@ -237,7 +237,9 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
 
   const positionedReferences = isVideo && (videoMode === 'frames' || usesMixedVideo || inputs.length > 0) || (isImage && linkedMedia.length > 0);
   const videoRatio = canvasVideoRatio(node.metadata, selectedProfile);
-  const videoSpec = `${videoRatio === 'adaptive' ? '自适应' : videoRatio} ${node.metadata?.vquality || '720P'} ${node.metadata?.seconds || 5}s 1个`;
+  const sourceDuration = followsSourceVideoDuration(selectedProfile?.id, videoMode);
+  const durationLabel = sourceDuration ? '跟随原视频时长' : `${node.metadata?.seconds || 5}s`;
+  const videoSpec = `${videoRatio === 'adaptive' ? '自适应' : videoRatio} ${node.metadata?.vquality || '720P'} ${durationLabel} 1个`;
   const imageSpec = `${imageRatio.id} 标准画质 ${imageSize ? `${imageSize.longEdge / 1024}K ` : ''}1张`;
   const prompt = node.metadata?.composerContent ?? node.metadata?.prompt ?? '';
   const visiblePrompt = prompt.replace(/@\[node:([^\]]+)\]/g, (_, id: string) => '@' + (videoMentionLabels.get(id) ?? connectedNodes.find((item) => item.id === id)?.title ?? '素材'));
@@ -309,7 +311,7 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
             </div>
           </GeneratorMenu>}
           {(isImage || isVideo) && <GeneratorMenu label="生成规格" testId="generation-specifications-trigger" open={openMenu === 'specifications'} onToggle={() => toggleMenu('specifications')} width="wide" trigger={<span>{isVideo ? videoSpec : imageSpec}</span>}>
-            {isVideo ? <CanvasVideoSettings node={node} model={model} onConfigChange={onConfigChange} resolutions={capabilities?.resolutions} durationRange={durationRange} ratios={canvasVideoRatios(node.metadata, selectedProfile)} ratio={videoRatio} inline /> : <CanvasImageSpecs metadata={node.metadata} profile={selectedProfile} update={(patch) => onConfigChange(node.id, patch)} />}
+            {isVideo ? <CanvasVideoSettings node={node} model={model} onConfigChange={onConfigChange} resolutions={capabilities?.resolutions} durationRange={durationRange} sourceDuration={sourceDuration} ratios={canvasVideoRatios(node.metadata, selectedProfile)} ratio={videoRatio} inline /> : <CanvasImageSpecs metadata={node.metadata} profile={selectedProfile} update={(patch) => onConfigChange(node.id, patch)} />}
           </GeneratorMenu>}
           {isImage && purpose && <CanvasPurposeSelect purpose={purpose} label="图片用途" disabled={busy || rewriting} onFocus={() => setOpenMenu(null)} />}
           {isVideo && capabilities?.audio && <button type="button" title="生成声音" aria-label="生成声音" aria-pressed={node.metadata?.generateAudio !== 'false'} onClick={() => onConfigChange(node.id, { generateAudio: node.metadata?.generateAudio === 'false' ? 'true' : 'false' })}>{node.metadata?.generateAudio === 'false' ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>}

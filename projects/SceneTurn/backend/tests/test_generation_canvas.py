@@ -86,6 +86,75 @@ def accepted_quote(response, live_service):
     return generation
 
 
+def test_happywan_quotes_real_project_video_and_freezes_model(live_service, sample_input_media):
+    client, _ = registered_client(live_service)
+    prompt = "保留画面中花瓣的纹理。"
+    with closing(client):
+        envelope, asset = upload_input(client, create_project(client), sample_input_media["video"])
+        envelope = save_canvas(client, envelope, [
+            node("clip", "config", "视频", generationMode="video", composerContent=prompt),
+            node("original", "video", "原片", storageKey=asset["id"]),
+        ], [connection("original", "clip")])
+        path = f"/projects/{envelope['project']['id']}/generations/quote"
+        body = {"sceneId": scene_id(envelope), "sourceNodeId": "clip", "prompt": prompt,
+                "duration": 45, "modelProfileId": "happywan", "resolution": "480P"}
+        for mode in ("text", "reference", "edit", "extend"):
+            data = {**body, "operationId": str(uuid.uuid4()), "videoInputMode": mode}
+            if mode != "text":
+                data["referenceVideoNodeId"] = "original"
+            item = accepted_quote(client.post(path, json=data), live_service)
+            frozen = item["input"]
+            input_seconds = 0 if mode == "text" else (asset["durationMs"] + 999) // 1000
+            assert frozen.get("billableInputSeconds", 0) == input_seconds
+            output_seconds = input_seconds if mode == "edit" else 45
+            assert frozen["duration"] == output_seconds
+            assert item["quotedCents"] == (input_seconds + output_seconds) * 30
+            assert frozen["priceVersion"] == "happywan-cn-beijing-2026-12-07-list"
+            assert frozen["model"] == "happywan" and frozen["provider"] == "aliyun-wan"
+            if mode == "text":
+                request = video_request(frozen)
+                assert request["input"]["prompt"] == frozen["prompt"]
+                assert request["parameters"]["reference_task_type"] == "auto" and request["parameters"]["duration"] == 45
+                assert "prompt_extend" not in request["parameters"]
+            else:
+                assert frozen["videoInputMode"] == mode
+                media = [{"type": "reference_video", "url": str(client.base_url.join(f"assets/{asset['id']}/content"))}]
+                parameters = video_request({**frozen, "media": media})["parameters"]
+                assert parameters["reference_task_type"] == mode
+                assert parameters["duration"] == (-1 if mode == "edit" else 45)
+                if mode in {"edit", "extend"}:
+                    assert frozen["ratio"] == "adaptive"
+            assert accepted_quote(client.post(path, json=data), live_service)["id"] == item["id"]
+        invalid = {**body, "modelProfileId": "wan-3-0", "operationId": str(uuid.uuid4()), "videoInputMode": "text"}
+        assert error_code(client.post(path, json=invalid), 422) == "MODEL_VIDEO_PARAMETERS_UNSUPPORTED"
+
+
+def test_happywan_maps_canvas_references_to_the_submitted_media(live_service, sample_input_media):
+    client, _ = registered_client(live_service)
+    with closing(client):
+        envelope, image = upload_input(client, create_project(client), sample_input_media["image"])
+        envelope, video = upload_input(client, envelope, sample_input_media["video"])
+        images = [f"flower-{i}" for i in range(1, 11)]
+        prompt = "沿用@图片1的花瓣颜色和@图片10的构图，动作参考@视频1。停留10秒。"
+        envelope = save_canvas(client, envelope, [
+            node("clip", "config", "视频", generationMode="video", composerContent=prompt),
+            *(node(name, "image", "花瓣", storageKey=image["id"]) for name in images),
+            node("motion", "video", "动作", storageKey=video["id"]),
+        ], [connection(name, "clip") for name in ["motion", *images]])
+        response = client.post(f"/projects/{envelope['project']['id']}/generations/quote", json={
+            "operationId": str(uuid.uuid4()), "sceneId": scene_id(envelope), "sourceNodeId": "clip", "prompt": prompt,
+            "modelProfileId": "happywan", "videoInputMode": "reference", "referenceImageNodeIds": images, "referenceVideoNodeId": "motion",
+        })
+        item = accepted_quote(response, live_service)
+        with sqlite3.connect(live_service.data_dir / "sceneturn.sqlite3") as database:
+            frozen = json.loads(database.execute("SELECT input_json FROM generations WHERE id=?", (item["id"],)).fetchone()[0])
+        assert frozen["sourcePrompt"] == prompt
+        media = [{"type": part["type"], "url": str(client.base_url.join(f"assets/{part['assetId']}/content"))} for part in frozen["canvasMedia"]]
+        body = video_request({**frozen, "media": media})
+        assert body["input"]["media"] == media
+        assert "沿用图1的花瓣颜色和图10的构图，动作参考视频1。停留10秒。" in body["input"]["prompt"]
+
+
 def rejected_quote(client, envelope, response, code):
     assert error_code(response, 422) == code
     listed = client.get(f"/projects/{envelope['project']['id']}/generations")

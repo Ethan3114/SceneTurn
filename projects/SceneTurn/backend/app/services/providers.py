@@ -13,7 +13,7 @@ from app.provider_models import ModelProviderConnection
 from app.provider_schemas import ProjectModelDefaults
 from app.services.connections import active_image_connection, require_image_connection
 from app.services.projects import get_operation, lock_write, record_project_version, require_project, require_revision, save_operation
-from app.services.wan import MAX_REFERENCE_IMAGES, VIDEO_INPUT_MODES
+from app.services.wan import HAPPYWAN, MAX_REFERENCE_IMAGES, PRICES as WAN_PRICES, VIDEO_INPUT_MODES
 
 
 ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -43,6 +43,9 @@ MODEL_PROFILES = {
         _profile("codex-image", "codex-local", "个人 Codex", "image", "gpt-image-2", maxReferences=5, localConnection=True),
         _profile("wan-3-0", "aliyun-wan", "Wan 3.0", "video", "wan3.0-video", firstFrame=True, lastFrame=True, audio=True, minDuration=2, maxDuration=30, resolutions=["480P", "720P", "1080P"],
             ratios=list(VIDEO_RATIOS), videoInputModes=list(VIDEO_INPUT_MODES), maxReferenceImages=MAX_REFERENCE_IMAGES),
+        _profile(HAPPYWAN, "aliyun-wan", "HappyWan", "video", HAPPYWAN, firstFrame=True, lastFrame=True, audio=True, minDuration=2, maxDuration=45,
+            resolutions=list(WAN_PRICES), ratios=list(VIDEO_RATIOS), videoInputModes=list(VIDEO_INPUT_MODES),
+            maxReferenceImages=MAX_REFERENCE_IMAGES, videoPricing={"centsPerSecond": WAN_PRICES}),
         *[_profile(identifier, "volcengine-ark", label, "video", model, firstFrame=True, lastFrame=last, audio=audio,
             ratios=list(VIDEO_RATIOS), **({"fixedFrameRatioMode": "adaptive"} if identifier.startswith("seedance-2-5") else {}),
             minDuration=2 if "1-0" in identifier else 4, maxDuration=30 if "2-5" in identifier else 12 if "1-0" in identifier else 15, resolutions=["480P", "720P"] if identifier in {"seedance-2-5-flash", "seedance-2-0-fast", "seedance-2-0-mini"} else ["480P", "720P", "1080P"], requiresEntitlement=True)

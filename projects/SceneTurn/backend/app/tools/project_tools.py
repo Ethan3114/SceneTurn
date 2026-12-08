@@ -124,7 +124,7 @@ class GenerationArguments(WireModel):
     source_node_id: str
     output_node_id: str
     prompt: str = Field(max_length=20000)
-    duration: int = Field(default=5, ge=2, le=30)
+    duration: int = Field(default=5, ge=2, le=45)
     resolution: Literal["480P", "720P", "1080P"] = "720P"
     clip_id: str | None = None
 

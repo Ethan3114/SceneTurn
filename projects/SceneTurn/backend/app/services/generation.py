@@ -27,7 +27,7 @@ from app.services.prompts.creative_skills import CANVAS_IMAGE_TASKS
 from app.services.media import download_video, resolve_asset_path
 from app.services.projects import iso_timestamp, lock_write, require_project, require_revision
 from app.services.video_join import join_videos
-from app.services.wan import MODEL, PRICES, PRICE_VERSION, REGION, WanClient, WanFailure, endpoint
+from app.services.wan import HAPPYWAN, HAPPYWAN_PRICE_VERSION, MODEL, PRICES, PRICE_VERSION, REGION, WanClient, WanFailure, endpoint
 from app.services.providers import freeze_selection, frozen_key, project_defaults
 from app.services.ark import ArkVideoClient, seedance_billing_limit
 
@@ -548,11 +548,12 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
             raise AppError(409, "GENERATION_TARGET_INVALID", "指定片段不存在或无法采用视频")
     provider = session.get(ProviderSettings, owner_id)
     selected_id = payload.get("modelProfileId") or project_defaults(project)["video"]
-    selected = freeze_selection(session, owner_id, project, "video", selected_id) if selected_id != "wan-3-0" else None
-    model = provider.model if provider else settings.generation_model
+    selected = None if selected_id in {"wan-3-0", HAPPYWAN} else freeze_selection(session, owner_id, project, "video", selected_id)
+    configured_model = provider.model if provider else settings.generation_model
+    model = HAPPYWAN if selected_id == HAPPYWAN else configured_model
     region = provider.region if provider else settings.generation_region
-    if selected is None and (model != MODEL or region != REGION):
-        raise AppError(422, "WAN_CONFIGURATION_UNSUPPORTED", "请使用北京地域的wan3.0-video配置")
+    if selected is None and (configured_model != MODEL or region != REGION):
+        raise AppError(422, "WAN_CONFIGURATION_UNSUPPORTED", "请使用北京地域的百炼视频业务空间")
     if selected is not None:
         capabilities = selected["capabilities"]
         if payload["resolution"] not in capabilities["resolutions"] or not capabilities["minDuration"] <= payload["duration"] <= capabilities["maxDuration"]:
@@ -569,16 +570,23 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
         model, region = selected["model"], selected["region"]
     else:
         rates = PRICES
+        max_duration = 45 if model == HAPPYWAN else 30
+        if not 2 <= payload["duration"] <= max_duration:
+            raise AppError(422, "MODEL_VIDEO_PARAMETERS_UNSUPPORTED", f"所选视频模型支持2至{max_duration}秒")
+        if model == HAPPYWAN and payload.get("videoInputMode") == "extend" and payload.get("referenceImageNodeIds"):
+            raise AppError(422, "WAN_MEDIA_INVALID", "HappyWan 延长视频只接受原视频")
     ratio = payload.get("ratio", "16:9")
-    if payload.get("videoInputMode") == "extend" or (payload.get("firstFrameNodeId") and selected and selected["capabilities"].get("fixedFrameRatioMode") == "adaptive"):
+    mode = payload.get("videoInputMode")
+    if mode == "extend" or (mode == "edit" and model == HAPPYWAN) or (payload.get("firstFrameNodeId") and selected and selected["capabilities"].get("fixedFrameRatioMode") == "adaptive"):
         if payload.get("ratio") not in {None, "adaptive"}:
             raise AppError(422, "MODEL_VIDEO_RATIO_ADAPTIVE_REQUIRED", "当前生成模式须使用自适应画幅")
         ratio = "adaptive"
     workspace_id = selected.get("workspaceId") if selected else provider.workspace_id if provider else ""
     legacy_receipt = retry_of is not None and canvas_video_inputs.uses_legacy_receipt(retry_of.input_json)
-    canvas_media = canvas_video_inputs.freeze_media(session, project, composition["inputs"], requested_media, payload["duration"], workspace_id, settings, legacy_receipt=legacy_receipt)
+    canvas_media = canvas_video_inputs.freeze_media(session, project, composition["inputs"], requested_media, payload["duration"], workspace_id, settings, legacy_receipt=legacy_receipt, model=model)
     input_seconds = (sum(item.get("durationMs", 0) for item in canvas_media) + 999) // 1000
-    quoted = (payload["duration"] + input_seconds) * rates[payload["resolution"]]
+    output_seconds = input_seconds if model == HAPPYWAN and mode == "edit" else payload["duration"]
+    quoted = (output_seconds + input_seconds) * rates[payload["resolution"]]
     if direct_canvas and quoted != payload["authorizedCents"]:
         raise AppError(409, "VIDEO_PRICE_CHANGED", f"本次视频费用上限为 ¥{quoted / 100:.2f}。请核对金额后再次点击生成",
                        details={"quotedCents": quoted})
@@ -588,14 +596,14 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
         "region": region,
         "model": model,
         **composition,
-        "duration": payload["duration"],
+        "duration": output_seconds,
         "resolution": payload["resolution"],
         "count": 1,
         "ratio": ratio,
         "audio": (selected["capabilities"]["audio"] if selected else True) and _node_metadata(source).get("generateAudio") != "false",
         "promptExtend": False,
         "watermark": False,
-        "priceVersion": selected["price"]["version"] if selected else PRICE_VERSION,
+        "priceVersion": selected["price"]["version"] if selected else HAPPYWAN_PRICE_VERSION if model == HAPPYWAN else PRICE_VERSION,
         "centsPerSecond": rates[payload["resolution"]],
         "maxAllowedCents": settings.max_generation_cents,
         "replaceExisting": bool(payload.get("clipId")),
@@ -711,10 +719,11 @@ def _provider_client(session: Session, generation: Generation, settings: Setting
     provider = session.get(ProviderSettings, generation.owner_id)
     if provider is None or not provider.api_key_encrypted:
         raise AppError(503, "WAN_NOT_CONFIGURED", "请先保存阿里云业务空间和API Key")
-    if any((provider.workspace_id != generation.input_json["workspaceId"], provider.region != generation.input_json["region"], provider.model != generation.input_json["model"])):
+    model = generation.input_json["model"]
+    if any((provider.workspace_id != generation.input_json["workspaceId"], provider.region != generation.input_json["region"], provider.model != MODEL, model not in {MODEL, HAPPYWAN})):
         raise AppError(409, "WAN_CONFIGURATION_CHANGED", "模型或业务空间与报价时不同，请重新查看报价；已有任务保留原配置")
     endpoint(provider.workspace_id, provider.region)
-    return WanClient(settings, provider.workspace_id, decode_secret(provider.api_key_encrypted, settings), provider.region)
+    return WanClient(settings, provider.workspace_id, decode_secret(provider.api_key_encrypted, settings), provider.region, model)
 
 
 def create_join_generation(session: Session, project_id: str, owner_id: str, payload: dict, settings: Settings, *, manage_transaction: bool = True) -> Generation:
@@ -812,7 +821,7 @@ def _confirm_locked_generation(session: Session, generation: Generation, owner_i
             raise AppError(409, "GENERATION_INPUT_CHANGED", "来源节点或参考素材已变化，请重新查看报价")
         if requested_media:
             current = canvas_video_inputs.freeze_media(session, project, composition["inputs"], requested_media, generation.input_json["duration"],
-                generation.input_json["workspaceId"], settings, legacy_receipt=canvas_video_inputs.uses_legacy_receipt(generation.input_json))
+                generation.input_json["workspaceId"], settings, legacy_receipt=canvas_video_inputs.uses_legacy_receipt(generation.input_json), model=generation.input_json["model"])
             if current != generation.input_json["canvasMedia"]:
                 raise AppError(409, "VIDEO_MEDIA_INPUT_CHANGED", "画布中的固定帧或参考素材已变化，请重新查看报价")
     else:

@@ -38,7 +38,7 @@ def video_rpc_database(transfer_rpc_database, request):
     return transfer_rpc_database
 
 
-@pytest.mark.parametrize("profile,status", [("wan-3-0", "submission_unknown"), ("seedance-2-0", "processing")])
+@pytest.mark.parametrize("profile,status", [("wan-3-0", "submission_unknown"), ("happywan", "submission_unknown"), ("seedance-2-0", "processing")])
 def test_paid_video_confirmation_atomically_reserves_and_never_duplicates(video_rpc_database, profile, status):
     admin, start, rpc_transaction = video_rpc_database
     prompt = "春雾散开，画面停在一座石桥上。"
@@ -50,7 +50,7 @@ def test_paid_video_confirmation_atomically_reserves_and_never_duplicates(video_
             return response.json()["user"]["id"]
 
         owner, neighbor = register(client), register(stranger)
-        if profile == "wan-3-0":
+        if profile in {"wan-3-0", "happywan"}:
             configured = client.put("/settings/wan", json={"workspaceId": "ws-test-project", "apiKey": secrets.token_urlsafe(24)})
             per_second = 60
         else:

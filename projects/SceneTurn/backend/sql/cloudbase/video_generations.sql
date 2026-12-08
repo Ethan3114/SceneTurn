@@ -28,7 +28,7 @@ DECLARE
 BEGIN
     PERFORM sceneturn.require_gateway_access();
     SELECT job.* INTO v_job FROM sceneturn.generations AS job
-        JOIN sceneturn.projects AS project ON project.id = job.project_id AND project.owner_id = job.owner_id
+        JOIN sceneturn.projects AS project ON project.id = job.project_id AND project.owner_id = job.owner_id AND project.data_json #>> '{metadata,deletedAt}' IS NULL
     WHERE job.id = p_job_id::text AND job.owner_id = p_owner_id::text;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'GENERATION_NOT_FOUND';
@@ -41,7 +41,7 @@ CREATE OR REPLACE FUNCTION public.sceneturn_video_list(p_owner_id uuid, p_projec
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     PERFORM sceneturn.require_gateway_access();
-    IF NOT EXISTS (SELECT 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text) THEN
+    IF NOT EXISTS (SELECT 1 FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL) THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
     RETURN coalesce((SELECT jsonb_agg(sceneturn.video_delivery(job) ORDER BY job.created_at DESC, job.id DESC)
@@ -82,12 +82,15 @@ BEGIN
             RAISE SQLSTATE 'PT409' USING MESSAGE = 'VIDEO_MEDIA_INPUT_CHANGED';
         END IF;
         IF v_item ->> 'type' = 'reference_video' THEN
-            IF v_video_ms <> 0 OR v_asset.mime_type <> 'video/mp4' OR v_asset.bytes NOT BETWEEN 1 AND 104857600
+            IF v_video_ms <> 0 OR v_asset.mime_type <> 'video/mp4' OR v_asset.bytes NOT BETWEEN 1 AND
+                (CASE WHEN p_input ->> 'model' = 'happywan' THEN 209715200 ELSE 104857600 END)
                 OR coalesce(v_item ->> 'durationMs', '') !~ '^[0-9]{1,5}$' THEN
                 RAISE SQLSTATE 'PT422' USING MESSAGE = 'VIDEO_MEDIA_INVALID';
             END IF;
             v_video_ms := (v_item ->> 'durationMs')::integer;
-            IF v_video_ms NOT BETWEEN 1000 AND 15000 THEN
+            IF (p_input ->> 'model' = 'happywan' AND
+                    (v_video_ms NOT BETWEEN 2000 AND 45000 OR v_asset.duration_ms IS DISTINCT FROM v_video_ms))
+                OR (p_input ->> 'model' <> 'happywan' AND v_video_ms NOT BETWEEN 1000 AND 15000) THEN
                 RAISE SQLSTATE 'PT422' USING MESSAGE = 'VIDEO_MEDIA_INVALID';
             END IF;
         ELSIF NOT starts_with(v_asset.mime_type, 'image/') OR v_asset.bytes NOT BETWEEN 1 AND 20971520 THEN
@@ -111,17 +114,18 @@ BEGIN
     IF p_input ->> 'region' IS DISTINCT FROM 'cn-beijing' OR v_resolution IS NULL OR v_resolution NOT IN ('480P','720P','1080P') THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'VIDEO_REQUEST_INVALID';
     END IF;
-    IF p_input ->> 'provider' = 'aliyun-wan' AND p_input ->> 'model' = 'wan3.0-video' THEN
+    IF p_input ->> 'provider' = 'aliyun-wan' AND p_input ->> 'model' IN ('wan3.0-video','happywan') THEN
         SELECT * INTO v_wan FROM sceneturn.provider_settings WHERE owner_id = p_owner;
         IF p_require_key AND (NOT FOUND OR coalesce(v_wan.api_key_encrypted, '') = '') THEN
             RAISE SQLSTATE 'PT503' USING MESSAGE = 'WAN_NOT_CONFIGURED';
         END IF;
         IF FOUND AND (v_wan.workspace_id, v_wan.model, v_wan.region) IS DISTINCT FROM
-            (p_input ->> 'workspaceId', p_input ->> 'model', p_input ->> 'region') THEN
+            (p_input ->> 'workspaceId', 'wan3.0-video', p_input ->> 'region') THEN
             RAISE SQLSTATE 'PT409' USING MESSAGE = 'WAN_CONFIGURATION_CHANGED';
         END IF;
         v_rate := CASE v_resolution WHEN '480P' THEN 30 WHEN '720P' THEN 60 ELSE 120 END;
-        v_price := jsonb_build_object('version', 'wan3.0-video-cn-beijing-2026-11-12-list', 'rate', v_rate, 'key', v_wan.api_key_encrypted);
+        v_price := jsonb_build_object('version', CASE WHEN p_input ->> 'model' = 'happywan' THEN 'happywan-cn-beijing-2026-12-07-list'
+            ELSE 'wan3.0-video-cn-beijing-2026-11-12-list' END, 'rate', v_rate, 'key', v_wan.api_key_encrypted);
     ELSIF p_input ->> 'provider' = 'volcengine-ark' AND v_model IN ('seedance-2-5','seedance-2-5-flash','seedance-2-0',
         'seedance-2-0-fast','seedance-2-0-mini','seedance-1-0-pro','seedance-1-0-pro-fast') THEN
         SELECT * INTO v_ark FROM sceneturn.model_provider_connections WHERE owner_id = p_owner AND scope_key = p_owner
@@ -185,7 +189,7 @@ BEGIN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'VIDEO_REQUEST_INVALID';
     END IF;
     PERFORM pg_advisory_xact_lock(8314610783521762916);
-    SELECT * INTO v_project FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text FOR UPDATE;
+    SELECT * INTO v_project FROM sceneturn.projects WHERE id = p_project_id::text AND owner_id = p_owner_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL FOR UPDATE;
     IF NOT FOUND THEN
         RAISE SQLSTATE 'PT404' USING MESSAGE = 'PROJECT_NOT_FOUND';
     END IF;
@@ -221,7 +225,12 @@ BEGIN
     END IF;
     v_duration := (p_frozen_input ->> 'duration')::integer;
     v_input_seconds := sceneturn.video_reference_seconds(p_owner_id::text, p_project_id::text, p_frozen_input);
-    IF v_duration < 2 OR v_duration + v_input_seconds > 30 OR
+    IF v_duration < 2 OR
+        (p_frozen_input ->> 'model' = 'happywan' AND (v_duration > 45
+            OR (p_frozen_input ->> 'videoInputMode' = 'edit' AND (v_input_seconds = 0 OR v_duration <> v_input_seconds))
+            OR (p_frozen_input ->> 'videoInputMode' IN ('edit','extend') AND p_frozen_input ->> 'ratio' IS DISTINCT FROM 'adaptive')
+            OR (p_frozen_input ->> 'videoInputMode' = 'extend' AND (v_input_seconds = 0 OR jsonb_array_length(p_frozen_input -> 'canvasMedia') <> 1)))) OR
+        (p_frozen_input ->> 'model' <> 'happywan' AND v_duration + v_input_seconds > 30) OR
         coalesce(p_frozen_input ->> 'billableInputSeconds', '0') IS DISTINCT FROM v_input_seconds::text THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'VIDEO_REQUEST_INVALID';
     END IF;
@@ -295,7 +304,7 @@ BEGIN
             v_job.source_digest, v_job.quoted_cents) THEN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'CONFIRMATION_INPUT_INVALID';
     END IF;
-    SELECT revision INTO v_revision FROM sceneturn.projects WHERE id = v_job.project_id AND owner_id = p_owner_id::text FOR UPDATE;
+    SELECT revision INTO v_revision FROM sceneturn.projects WHERE id = v_job.project_id AND owner_id = p_owner_id::text AND data_json #>> '{metadata,deletedAt}' IS NULL FOR UPDATE;
     IF p_expected_revision IS DISTINCT FROM v_revision OR p_expected_revision IS DISTINCT FROM v_job.project_revision THEN
         RAISE SQLSTATE 'PT409' USING MESSAGE = 'PROJECT_REVISION_CONFLICT';
     END IF;

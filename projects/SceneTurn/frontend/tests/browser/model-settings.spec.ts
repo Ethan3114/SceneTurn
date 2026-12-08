@@ -32,6 +32,17 @@ async function openMaterialModelPicker(page: Page, projectId: string) {
   return picker;
 }
 
+test('HappyWan 使用当前账号的阿里云连接并保留项目原有视频默认项', async ({ page }) => {
+  const id = await createProject(page);
+  await page.goto(`/zh-CN/settings/models?projectId=${id}`);
+  const directory = page.getByRole('region', { name: '模型目录' });
+  await expect(directory.getByText('HappyWan', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /视频.*Wan 3\.0|Wan 3\.0.*视频/ }).click();
+  const picker = page.getByRole('dialog', { name: '选择视频模型' });
+  await expect(picker.getByRole('radio', { name: 'HappyWan', exact: true })).toBeDisabled();
+  await expect(picker.getByRole('radio', { name: 'Wan 3.0', exact: true })).toBeChecked();
+});
+
 test('桌面模型目录、项目默认值与账号隔离', async ({ page, browser }) => {
   await page.setViewportSize({ width: 1280, height: 960 });
   const id = await createProject(page);

@@ -18,7 +18,7 @@ class SegmentQuote(MediaOperation):
 class SequenceSegment(WireModel):
     title: str = Field(min_length=1, max_length=200)
     prompt: str = Field(min_length=1, max_length=20000)
-    duration: int = Field(ge=2, le=30, strict=True)
+    duration: int = Field(ge=2, le=45, strict=True)
     resolution: Literal["480P", "720P", "1080P"] = "720P"
     clip_id: str | None = Field(default=None, min_length=1, max_length=100)
 

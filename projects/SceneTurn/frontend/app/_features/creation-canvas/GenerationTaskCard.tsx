@@ -40,7 +40,7 @@ export function VideoGenerationReview({ task, revision, inputDirty, busy, source
   const sourceMode = task.input.videoInputMode;
   const modeLabel = typeof sourceMode === 'string' && Object.hasOwn(videoSourceLabels, sourceMode) ? videoSourceLabels[sourceMode as keyof typeof videoSourceLabels]
     : media.some((item) => item.label === '首帧') ? videoSourceLabels.frames : videoSourceLabels.text;
-  const model = task.input.model === 'wan3.0-video' ? 'Wan 3.0' : task.input.model;
+  const model = task.input.model === 'wan3.0-video' ? 'Wan 3.0' : task.input.model === 'happywan' ? 'HappyWan' : task.input.model;
   const ratio = task.input.ratio === 'adaptive' ? '自适应' : task.input.ratio;
 
   return <Modal

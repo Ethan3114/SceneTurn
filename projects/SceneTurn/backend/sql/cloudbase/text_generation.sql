@@ -162,7 +162,7 @@ BEGIN
             OR coalesce(p_frozen_input ->> 'visionTokenAllowance','') !~ '^[1-9][0-9]{3,4}$'))
         OR ((p_frozen_input ? 'videoPromptSeconds') AND (
             p_task <> 'video_prompt' OR jsonb_typeof(p_frozen_input -> 'videoPromptSeconds') IS DISTINCT FROM 'number'
-            OR (p_frozen_input ->> 'videoPromptSeconds') !~ '^([1-9]|[12][0-9]|30)$'))
+            OR (p_frozen_input ->> 'videoPromptSeconds') !~ '^([1-9]|[1-3][0-9]|4[0-5])$'))
         OR (p_frozen_input ? 'inlineImageRewrite') IS DISTINCT FROM (v_inline AND p_task = 'image_prompt')
         OR (p_frozen_input ? 'inlineVideoRewrite') IS DISTINCT FROM (v_inline AND p_task = 'video_prompt') THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_REQUEST_INVALID';

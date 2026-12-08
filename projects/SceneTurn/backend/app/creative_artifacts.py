@@ -415,7 +415,7 @@ class VideoMotionPrompt(ArtifactModel):
     camera_movement: Text = Field(title="镜头运动、速度和起止构图")
     continuity_constraints: Texts = Field(title="沿用两张定稿的身份与空间要求")
     negative_prompt: Texts = Field(title="需要避免的运动和连续性缺陷")
-    duration_seconds: int = Field(ge=2, le=30, title="采用分镜的完整秒数")
+    duration_seconds: int = Field(ge=2, le=45, title="采用分镜的完整秒数，须在本次视频模型的时长范围内")
     resolution: Literal["480P", "720P", "1080P"] = Field(title="视频清晰度")
     audio_requirement: Text = Field(title="镜头期间的声音要求")
 
