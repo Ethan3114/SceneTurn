@@ -1,18 +1,28 @@
 import base64
 import json
+import secrets
 import sqlite3
 import sys
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
 
+import httpx
 import pytest
+from PIL import Image
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.models import Generation
+from app.models import Asset, Generation
+from app.media_models import MediaSequence
 from app.services.canvas_video_inputs import media_payload
+from app.services.generation import quote_generation
+from app.services.media_sequences import freeze_sequence
+from app.services.providers import LEGACY_DEFAULTS
+from app.services.video_boundaries import media_payload as boundary_media_payload
+from app.services.video_reference_links import REFERENCE_PREFIX, reference_signature
 from app.services.wan import video_request
 from test_api import create_project, error_code, registered_client, scene_id
 
@@ -129,18 +139,26 @@ def test_happywan_quotes_real_project_video_and_freezes_model(live_service, samp
         assert error_code(client.post(path, json=invalid), 422) == "MODEL_VIDEO_PARAMETERS_UNSUPPORTED"
 
 
-def test_happywan_maps_canvas_references_to_the_submitted_media(live_service, sample_input_media):
+def test_happywan_maps_canvas_references_to_the_submitted_media(live_service, sample_input_media, tmp_path):
     client, _ = registered_client(live_service)
     with closing(client):
         envelope, image = upload_input(client, create_project(client), sample_input_media["image"])
         envelope, video = upload_input(client, envelope, sample_input_media["video"])
+        originals = [(image["id"], *sample_input_media["image"])]
+        with Image.open(sample_input_media["image"][0]) as picture:
+            for extension, mime_type in (("jpg", "image/jpeg"), ("webp", "image/webp")):
+                path = tmp_path / f"flower.{extension}"
+                picture.convert("RGB").save(path)
+                envelope, uploaded = upload_input(client, envelope, (path, mime_type))
+                originals.append((uploaded["id"], path, mime_type))
         images = [f"flower-{i}" for i in range(1, 11)]
+        ordered = [originals[index % len(originals)] for index in range(len(images))]
         prompt = "沿用@图片1的花瓣颜色和@图片10的构图，动作参考@视频1。停留10秒。"
         envelope = save_canvas(client, envelope, [
             node("clip", "config", "视频", generationMode="video", composerContent=prompt),
-            *(node(name, "image", "花瓣", storageKey=image["id"]) for name in images),
+            *(node(name, "image", "花瓣", storageKey=original[0]) for name, original in zip(images, ordered, strict=True)),
             node("motion", "video", "动作", storageKey=video["id"]),
-        ], [connection(name, "clip") for name in ["motion", *images]])
+        ], [connection(name, "clip") for name in ["motion", *reversed(images)]])
         response = client.post(f"/projects/{envelope['project']['id']}/generations/quote", json={
             "operationId": str(uuid.uuid4()), "sceneId": scene_id(envelope), "sourceNodeId": "clip", "prompt": prompt,
             "modelProfileId": "happywan", "videoInputMode": "reference", "referenceImageNodeIds": images, "referenceVideoNodeId": "motion",
@@ -149,10 +167,156 @@ def test_happywan_maps_canvas_references_to_the_submitted_media(live_service, sa
         with sqlite3.connect(live_service.data_dir / "sceneturn.sqlite3") as database:
             frozen = json.loads(database.execute("SELECT input_json FROM generations WHERE id=?", (item["id"],)).fetchone()[0])
         assert frozen["sourcePrompt"] == prompt
-        media = [{"type": part["type"], "url": str(client.base_url.join(f"assets/{part['assetId']}/content"))} for part in frozen["canvasMedia"]]
+        engine = create_engine(f"sqlite+pysqlite:///file:{live_service.data_dir / 'sceneturn.sqlite3'}?mode=ro&uri=true")
+        with Session(engine) as session:
+            upload_media = media_payload(session, session.get(Generation, item["id"]), Settings(data_dir=live_service.data_dir))
+        engine.dispose()
+        assert upload_media[0]["path"].read_bytes() == sample_input_media["video"][0].read_bytes()
+        for part, (_, path, mime_type) in zip(upload_media[1:], ordered, strict=True):
+            header, content = part["url"].split(",", 1)
+            assert part["type"] == "reference_image" and header == f"data:{mime_type};base64"
+            assert base64.b64decode(content, validate=True) == path.read_bytes()
+        media = [{"type": "reference_video", "url": str(client.base_url.join(f"assets/{video['id']}/content"))}, *upload_media[1:]]
         body = video_request({**frozen, "media": media})
         assert body["input"]["media"] == media
         assert "沿用图1的花瓣颜色和图10的构图，动作参考视频1。停留10秒。" in body["input"]["prompt"]
+
+
+def test_happywan_serves_only_confirmed_selected_images_through_expiring_links(live_service, sample_input_media, tmp_path):
+    owner, _ = registered_client(live_service)
+    stranger, _ = registered_client(live_service)
+    settings = Settings(data_dir=live_service.data_dir, frontend_origin="https://studio.example.com")
+    source_file, mime_type = sample_input_media["image"]
+    local_file = tmp_path / "flower.jpg"
+    with Image.open(source_file) as original:
+        original.convert("RGB").save(local_file)
+    engine = create_engine(f"sqlite+pysqlite:///file:{live_service.data_dir / 'sceneturn.sqlite3'}?mode=ro&uri=true")
+    with closing(owner), closing(stranger), live_service.client() as visitor, Session(engine) as session:
+        configured = owner.put("/settings/wan", json={"workspaceId": "ws-test-project", "apiKey": secrets.token_urlsafe(24)})
+        assert configured.status_code == 200, configured.text
+        source, shared = upload_input(owner, create_project(owner, "参考图片来源"), (source_file, mime_type))
+        target, local = upload_input(owner, create_project(owner, "目标画布"), (local_file, "image/jpeg"))
+        _, unused = upload_input(owner, create_project(owner, "其他素材"), (source_file, mime_type))
+        _, private = upload_input(stranger, create_project(stranger), (source_file, mime_type))
+        prompt = "让花瓣在微风中轻摆。"
+        target = save_canvas(owner, target, [
+            node("clip", "config", "花瓣", generationMode="video", composerContent=prompt),
+            node("local", "image", "当前项目", storageKey=local["id"]),
+            node("shared", "image", "跨项目参考", storageKey=shared["id"]),
+            node("unused", "image", "未选择", storageKey=unused["id"]),
+            node("private", "image", "其他账号", storageKey=private["id"]),
+        ], [connection(name, "clip") for name in ["local", "shared", "unused", "private"]])
+        quote_path = f"/projects/{target['project']['id']}/generations/quote"
+        body = {"sceneId": scene_id(target), "sourceNodeId": "clip", "prompt": prompt, "modelProfileId": "happywan",
+                "videoInputMode": "reference", "duration": 2, "resolution": "480P"}
+        denied = owner.post(quote_path, json={**body, "operationId": str(uuid.uuid4()), "referenceImageNodeIds": ["private"]})
+        assert error_code(denied, 422) == "VIDEO_MEDIA_INPUT_NOT_READY"
+        item = accepted_quote(owner.post(quote_path, json={
+            **body, "operationId": str(uuid.uuid4()), "referenceImageNodeIds": ["shared", "local"],
+        }), live_service)
+        job = session.get(Generation, item["id"])
+        assert [part.get("assetProjectId") for part in job.input_json["canvasMedia"]] == [source["project"]["id"], None]
+        base = httpx.URL(live_service.base_url)
+
+        def signed_url(asset_id, expires):
+            asset = session.get(Asset, asset_id)
+            signature = reference_signature(settings, job, asset, expires)
+            return base.copy_with(path=f"{REFERENCE_PREFIX}/{job.id}/{asset.id}/{expires}/{signature}")
+
+        early_url = signed_url(shared["id"], int(time.time()) + 60)
+        assert error_code(visitor.get(early_url), 404) == "VIDEO_REFERENCE_UNAVAILABLE"
+        confirmed = owner.post(f"/generations/{job.id}/confirm",
+                               json={"confirmationHash": item["confirmationHash"], "expectedRevision": target["revision"]})
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["generation"]["status"] == "queued"
+        session.refresh(job)
+        media = media_payload(session, job, settings)
+        assert video_request({**job.input_json, "media": media})["input"]["media"] == media
+        signatures = []
+        for part, (asset, path, mime) in zip(media, [(shared, source_file, mime_type), (local, local_file, "image/jpeg")], strict=True):
+            assert part["type"] == "reference_image"
+            link = httpx.URL(part["url"])
+            assert (link.scheme, link.host, link.query) == ("https", "studio.example.com", b"")
+            prefix, generation_id, asset_id, expires, signature = link.path.rsplit("/", 4)
+            assert (prefix, generation_id, asset_id) == (REFERENCE_PREFIX, job.id, asset["id"])
+            assert 1790 <= int(expires) - int(time.time()) <= 1800
+            signatures.append(signature)
+            address = base.copy_with(path=link.path)
+            expected = path.read_bytes()
+            head = visitor.head(address)
+            assert head.status_code == 200 and not head.content
+            assert head.headers["content-type"] == mime and head.headers["content-length"] == str(len(expected))
+            fetched = visitor.get(address)
+            assert fetched.status_code == 200 and fetched.content == expected
+            assert fetched.headers["content-type"] == mime and "no-store" in fetched.headers["cache-control"]
+
+        wrong_signature = ("1" if signature[0] == "0" else "0") + signature[1:]
+        tampered = base.copy_with(path=f"{prefix}/{job.id}/{local['id']}/{expires}/{wrong_signature}")
+        invalid_urls = [tampered, signed_url(shared["id"], int(time.time()) - 1),
+                        signed_url(unused["id"], int(expires)), signed_url(private["id"], int(expires))]
+        for url in invalid_urls:
+            assert error_code(visitor.get(url), 404) == "VIDEO_REFERENCE_UNAVAILABLE"
+        for method in ["POST", "PUT", "DELETE"]:
+            assert visitor.request(method, address).status_code == 405
+        log = (live_service.data_dir.parent / "server.log").read_text()
+        assert "/api/v1/projects" in log
+        signatures.extend(url.path.rsplit("/", 1)[1] for url in [early_url, *invalid_urls])
+        assert not any(signature in log for signature in signatures)
+    engine.dispose()
+
+
+def test_happywan_sequence_preserves_original_first_and_last_frame_bytes(live_service, sample_input_media, tmp_path):
+    client, _ = registered_client(live_service)
+    with closing(client):
+        configured = client.put("/settings/wan", json={"workspaceId": "ws-test-project", "apiKey": secrets.token_urlsafe(24)})
+        assert configured.status_code == 200, configured.text
+        first = sample_input_media["image"][0]
+        last = tmp_path / "flower.jpg"
+        with Image.open(first) as image:
+            image.convert("RGB").save(last, format="JPEG")
+        envelope, first_asset = upload_input(client, create_project(client), (first, "image/png"))
+        envelope, last_asset = upload_input(client, envelope, (last, "image/jpeg"))
+        defaults = client.put(f"/projects/{envelope['project']['id']}/model-defaults", json={
+            **LEGACY_DEFAULTS, "video": "happywan", "expectedRevision": envelope["revision"], "operationId": str(uuid.uuid4())})
+        assert defaults.status_code == 200, defaults.text
+        response = client.post(f"/projects/{envelope['project']['id']}/scenes/{scene_id(envelope)}/media-sequences",
+            json={"operationId": str(uuid.uuid4()), "expectedRevision": defaults.json()["revision"], "title": "花朵",
+                  "frameAssetIds": [first_asset["id"], last_asset["id"]],
+                  "segments": [{"title": "花瓣", "prompt": "镜头停留在花瓣上。", "duration": 2, "resolution": "480P"}]})
+        assert response.status_code == 201, response.text
+        sequence_id = response.json()["sequence"]["id"]
+        engine = create_engine(f"sqlite:///{live_service.data_dir / 'sceneturn.sqlite3'}")
+        settings = Settings(data_dir=live_service.data_dir)
+        hosted = Settings(data_dir=live_service.data_dir, frontend_origin="https://studio.example.com")
+        with Session(engine) as session, live_service.client() as visitor:
+            sequence = session.get(MediaSequence, sequence_id)
+            segment = sequence.input_json["segments"][0]
+            frozen = freeze_sequence(session, sequence, segment["key"], settings)
+            request = {key: segment[key] for key in ["sourceNodeId", "outputNodeId", "prompt", "duration", "resolution"]}
+            job = quote_generation(session, sequence.project_id, sequence.owner_id, {
+                **request, "sceneId": sequence.scene_id, "boundaryFrames": frozen, "reservedClipId": segment["clipId"],
+                "operationId": str(uuid.uuid4()), "modelProfileId": sequence.input_json["modelProfileId"],
+            }, settings)
+            assert job.status == "awaiting_confirmation" and job.input_json["model"] == "happywan"
+            assert "canvasMedia" not in job.input_json and job.input_json["boundaryFrames"] == frozen
+            confirmed = client.post(f"/generations/{job.id}/confirm",
+                                    json={"confirmationHash": job.input_hash, "expectedRevision": job.project_revision})
+            assert confirmed.status_code == 200, confirmed.text
+            session.refresh(job)
+            assert job.status == "queued"
+            local_media = boundary_media_payload(session, sequence.owner_id, frozen, settings, generation=job)
+            hosted_media = boundary_media_payload(session, sequence.owner_id, frozen, hosted, generation=job)
+            expected = [("first_frame", first, "image/png"), ("last_frame", last, "image/jpeg")]
+            for inline, link, (role, path, mime) in zip(local_media, hosted_media, expected, strict=True):
+                assert inline["type"] == link["type"] == role
+                header, content = inline["url"].split(",", 1)
+                assert header == f"data:{mime};base64" and base64.b64decode(content, validate=True) == path.read_bytes()
+                url = httpx.URL(link["url"])
+                assert url.host == "studio.example.com" and url.path.startswith(f"{REFERENCE_PREFIX}/{job.id}/")
+                fetched = visitor.get(httpx.URL(live_service.base_url).copy_with(path=url.path))
+                assert fetched.status_code == 200 and fetched.content == path.read_bytes()
+                assert fetched.headers["content-type"] == mime
+        engine.dispose()
 
 
 def rejected_quote(client, envelope, response, code):

@@ -59,6 +59,14 @@ def test_real_http_registry_defaults_ownership_and_unconfigured_generation(live_
         assert not any("qwen" in item["model"] for item in catalog["models"] if item["kind"] == "image")
         assert not any(item["available"] for item in catalog["models"])
         assert "apiKey" not in json.dumps(catalog)
+        invalid_workspace = "LTAI" + secrets.token_hex(10)
+        for route, fields in [
+            ("/settings/model-providers/aliyun-wan", {}),
+            ("/settings/wan", {"apiKey": secrets.token_urlsafe(24)}),
+        ]:
+            rejected = first.put(route, json={**fields, "workspaceId": invalid_workspace})
+            assert error_code(rejected, 422) == "WAN_WORKSPACE_INVALID"
+        assert first.get("/settings/wan").json()["configured"] is False
         error_code(second.get("/settings/model-providers", params={"projectId": project_id}), 404)
         forbidden = {**LEGACY_DEFAULTS, "image": "codex-image", "expectedRevision": envelope["revision"], "operationId": str(uuid.uuid4())}
         assert error_code(first.put(f"/projects/{project_id}/model-defaults", json=forbidden), 409) == "CODEX_IMAGE_CONNECTION_UNAVAILABLE"

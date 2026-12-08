@@ -14,6 +14,7 @@ from app.provider_schemas import ProjectModelDefaults
 from app.services.connections import active_image_connection, require_image_connection
 from app.services.projects import get_operation, lock_write, record_project_version, require_project, require_revision, save_operation
 from app.services.wan import HAPPYWAN, MAX_REFERENCE_IMAGES, PRICES as WAN_PRICES, VIDEO_INPUT_MODES
+from app.services.wan import endpoint as wan_endpoint
 
 
 ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -143,6 +144,8 @@ def model_registry_response(records, *, wan_workspace=None, codex_image=False, d
 def validate_provider_fields(provider_id, body):
     if provider_id not in PROVIDER_IDS:
         raise AppError(422, "MODEL_PROVIDER_UNSUPPORTED", "供应商未获支持")
+    if provider_id == "aliyun-wan" and body.workspace_id is not None:
+        wan_endpoint(body.workspace_id, body.region)
     if body.api_keys is not None and provider_id != "sensetime" or body.api_key is not None and provider_id == "sensetime":
         raise AppError(422, "MODEL_CREDENTIAL_FIELDS_INVALID", "请使用当前供应商对应的凭据输入字段")
     if body.base_url is not None and body.base_url != (ARK_BASE_URL if provider_id == "volcengine-ark" else "https://api.deepseek.com" if provider_id == "deepseek" else "https://token.sensenova.cn/v1" if provider_id == "sensetime" else ""):

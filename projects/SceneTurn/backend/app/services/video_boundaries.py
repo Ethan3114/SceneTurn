@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import io
 
@@ -12,6 +11,7 @@ from app.models import Asset, Canvas
 from app.services.media import resolve_asset_path
 from app.services.projects import payload_digest
 from app.services.material_references import reusable_boundary_frames
+from app.services.video_reference_links import image_media_source
 
 
 def _approved_review(run, storyboard_node_id, artifact_hash):
@@ -117,7 +117,13 @@ def validate_frozen_boundaries(session, owner_id, frozen, settings):
         raise AppError(409, "VIDEO_BOUNDARIES_CHANGED", "分镜首尾帧已有更新，请重新确认视频任务")
 
 
-def media_payload(session, owner_id, frozen, settings):
+def media_payload(session, owner_id, frozen, settings, *, generation=None):
     validate_frozen_boundaries(session, owner_id, frozen, settings)
-    return [{"type": item["type"], "url": f"data:{asset.mime_type};base64,{base64.b64encode(resolve_asset_path(settings, asset.relpath).read_bytes()).decode()}"}
-        for item in frozen["frames"] for asset in [session.get(Asset, item["assetId"])]]
+    media = []
+    for item in frozen["frames"]:
+        asset = session.get(Asset, item["assetId"])
+        data = resolve_asset_path(settings, asset.relpath).read_bytes()
+        if hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise AppError(409, "VIDEO_BOUNDARIES_CHANGED", "分镜首尾帧已有更新，请重新确认视频任务")
+        media.append({"type": item["type"], **image_media_source(settings, generation, asset, data)})
+    return media

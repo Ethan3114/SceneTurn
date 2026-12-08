@@ -99,6 +99,8 @@ class WanFailure(Exception):
 def endpoint(workspace_id: str, region: str = REGION) -> str:
     if region != REGION:
         raise AppError(422, "WAN_REGION_UNSUPPORTED", "本阶段只支持北京地域，请检查地区设置")
+    if re.fullmatch(r"LTAI[A-Z0-9]{12,}", workspace_id, re.IGNORECASE):
+        raise AppError(422, "WAN_WORKSPACE_INVALID", "此处填入了 AccessKey ID。请从百炼「业务空间管理」复制业务空间 ID。")
     if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", workspace_id):
         raise AppError(422, "WAN_WORKSPACE_INVALID", "业务空间ID必须是有效的官方域名标识")
     return f"https://{workspace_id}.{REGION}.maas.aliyuncs.com"

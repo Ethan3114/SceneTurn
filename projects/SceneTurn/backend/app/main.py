@@ -21,9 +21,11 @@ from app.services.text_generation import text_worker_loop
 from app.services.agent import agent_worker_loop
 from app.services.image_queue import image_worker_done, image_worker_loop, require_image_worker, wait_image_worker
 from app.services.transfer_worker import HostedTransferWorker, transfer_worker_loop
+from app.services.video_reference_links import OmitVideoReferenceAccessLog
 
 
 logger = logging.getLogger("sceneturn")
+logging.getLogger("uvicorn.access").addFilter(OmitVideoReferenceAccessLog())
 settings = get_settings()
 
 

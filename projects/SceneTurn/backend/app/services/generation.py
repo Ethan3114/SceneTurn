@@ -582,6 +582,8 @@ def quote_generation(session: Session, project_id: str, owner_id: str, payload: 
             raise AppError(422, "MODEL_VIDEO_RATIO_ADAPTIVE_REQUIRED", "当前生成模式须使用自适应画幅")
         ratio = "adaptive"
     workspace_id = selected.get("workspaceId") if selected else provider.workspace_id if provider else ""
+    if workspace_id and model in {MODEL, HAPPYWAN}:
+        endpoint(workspace_id, region)
     legacy_receipt = retry_of is not None and canvas_video_inputs.uses_legacy_receipt(retry_of.input_json)
     canvas_media = canvas_video_inputs.freeze_media(session, project, composition["inputs"], requested_media, payload["duration"], workspace_id, settings, legacy_receipt=legacy_receipt, model=model)
     input_seconds = (sum(item.get("durationMs", 0) for item in canvas_media) + 999) // 1000
@@ -950,13 +952,17 @@ async def _submit(settings: Settings, factory: sessionmaker, generation_id: str,
         try:
             with factory() as session:
                 generation = _worker_generation(session, generation_id, worker_id)
-                media = canvas_video_inputs.media_payload(session, generation, settings) if frozen_input.get("canvasMedia") else media_payload(session, generation.owner_id, frozen_input["boundaryFrames"], settings)
+                if frozen_input.get("canvasMedia"):
+                    media = canvas_video_inputs.media_payload(session, generation, settings)
+                else:
+                    media = media_payload(session, generation.owner_id, frozen_input["boundaryFrames"], settings, generation=generation)
             provider_media = []
             for item in media:
                 if "path" in item:
                     if not isinstance(client, WanClient):
-                        raise AppError(422, "MODEL_VIDEO_REFERENCE_UNSUPPORTED", "当前画布视频参考功能使用 Wan 3.0")
-                    item = {"type": item["type"], "url": await client.upload_reference_video(item["path"])}
+                        raise AppError(422, "MODEL_VIDEO_REFERENCE_UNSUPPORTED", "当前模型不支持百炼素材上传")
+                    url = await client.upload_reference_video(item["path"])
+                    item = {"type": item["type"], "url": url}
                 provider_media.append(item)
             frozen_input = {**frozen_input, "media": provider_media}
         except (AppError, OSError, WanFailure) as failure:

@@ -17,9 +17,22 @@ from app.services.media import resolve_asset_path, save_upload
 from app.services.object_storage import private_storage
 from app.services.projects import lock_write, require_project
 from app.services.transfer_rpc import TransferRpc
+from app.services.canvas_video_inputs import frame_bytes
+from app.services.video_reference_links import resolve_reference
 
 
 router = APIRouter(tags=["assets"])
+
+
+@router.api_route("/video-reference/{generation_id}/{asset_id}/{expires}/{signature}", methods=["GET", "HEAD"], include_in_schema=False)
+def video_reference_image(generation_id: str, asset_id: str, expires: int, signature: str, request: Request,
+                          session: Session = Depends(get_db)):
+    settings = get_settings()
+    asset, role = resolve_reference(session, settings, generation_id, asset_id, expires, signature)
+    data = frame_bytes(asset, settings, role)
+    return Response(content=b"" if request.method == "HEAD" else data, media_type=asset.mime_type,
+                    headers={"Content-Length": str(len(data)), "Cache-Control": "private, no-store",
+                             "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
 
 
 def owned_asset(session: Session, asset_id: str, owner_id: str) -> Asset:

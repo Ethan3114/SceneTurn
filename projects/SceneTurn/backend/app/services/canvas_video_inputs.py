@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import io
 import math
@@ -13,6 +12,8 @@ from sqlalchemy import select
 from app.core.errors import AppError
 from app.models import Asset, Generation
 from app.services.media import probe_media, resolve_asset_path
+from app.services.projects import require_project
+from app.services.video_reference_links import image_media_source
 from app.services.wan import HAPPYWAN, MAX_REFERENCE_IMAGES, MODEL, VIDEO_INPUT_MODES
 
 
@@ -69,7 +70,7 @@ def prompt_assets(media: list, inputs: list[dict]) -> list[dict]:
     return assets
 
 
-def _frame_bytes(asset, settings, media_type):
+def frame_bytes(asset, settings, media_type):
     label = "参考图片" if media_type == "reference_image" else "固定帧图片"
     path = resolve_asset_path(settings, asset.relpath)
     if asset.mime_type not in FRAME_TYPES or not path.is_file() or path.stat().st_size != asset.bytes or asset.bytes > 20 * 1024 * 1024:
@@ -164,12 +165,18 @@ def freeze_media(session, project, resources, requested, output_duration, worksp
         resource = by_node.get(node_id)
         required_kind = "video" if media_type == "reference_video" else "image"
         asset_id = (resource or {}).get("storageKey") or (resource or {}).get("assetId")
-        asset = session.scalar(select(Asset).where(Asset.id == asset_id, Asset.owner_id == project.owner_id, Asset.project_id == project.id))
+        query = select(Asset).where(Asset.id == asset_id, Asset.owner_id == project.owner_id)
+        if model != HAPPYWAN or required_kind != "image":
+            query = query.where(Asset.project_id == project.id)
+        asset = session.scalar(query)
         if resource is None or resource["type"] != required_kind or asset is None:
             raise AppError(422, "VIDEO_MEDIA_INPUT_NOT_READY", "请选择通过连线接入并已保存在项目内的对应素材节点")
         item = {"type": media_type, "nodeId": node_id, "assetId": asset.id, "sha256": asset.sha256}
         if required_kind == "image":
-            _frame_bytes(asset, settings, media_type)
+            if asset.project_id != project.id:
+                require_project(session, asset.project_id, project.owner_id)
+                item["assetProjectId"] = asset.project_id
+            frame_bytes(asset, settings, media_type)
         else:
             if legacy_receipt:
                 url, duration = _legacy_reference_video(session, asset, settings, workspace_id)
@@ -187,7 +194,7 @@ def media_payload(session, generation, settings):
     payload = []
     for item in generation.input_json["canvasMedia"]:
         asset = session.get(Asset, item["assetId"])
-        if asset is None or (asset.owner_id, asset.project_id, asset.sha256) != (generation.owner_id, generation.project_id, item["sha256"]):
+        if asset is None or (asset.owner_id, asset.project_id, asset.sha256) != (generation.owner_id, item.get("assetProjectId", generation.project_id), item["sha256"]):
             raise AppError(409, "VIDEO_MEDIA_INPUT_CHANGED", "已确认的画布素材发生变化")
         if item["type"] == "reference_video":
             if "receiptSha256" in item:
@@ -201,7 +208,9 @@ def media_payload(session, generation, settings):
             if duration != item["durationMs"]:
                 raise AppError(409, "VIDEO_MEDIA_INPUT_CHANGED", "原视频的时长已经变化，请重新确认")
         else:
-            data = _frame_bytes(asset, settings, item["type"])
-            source = {"url": f"data:{asset.mime_type};base64,{base64.b64encode(data).decode()}"}
+            if asset.project_id != generation.project_id:
+                require_project(session, asset.project_id, generation.owner_id)
+            data = frame_bytes(asset, settings, item["type"])
+            source = image_media_source(settings, generation, asset, data)
         payload.append({"type": item["type"], **source})
     return payload

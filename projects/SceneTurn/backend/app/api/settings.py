@@ -12,6 +12,7 @@ from app.provider_schemas import ModelProviderUpdate
 from app.schemas import UserView, WanSettingsInput, WanSettingsView
 from app.services.cloudbase_database import gateway_enabled
 from app.services.model_provider_repository import CloudBaseModelProviderRepository, ProviderRegistrySnapshot
+from app.services.wan import endpoint as wan_endpoint
 
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -44,6 +45,7 @@ def get_wan_settings(user: User = Depends(current_user), session: Session = Depe
 
 @router.put("/wan", response_model=WanSettingsView)
 def put_wan_settings(body: WanSettingsInput, user: UserView = Depends(current_user), session: Session = Depends(get_db)):
+    wan_endpoint(body.workspace_id, body.region)
     settings = get_settings()
     if gateway_enabled(settings):
         repository = CloudBaseModelProviderRepository(settings)
