@@ -26,6 +26,7 @@ from app.services.generation import _canvas_composition
 from app.services.projects import lock_write
 from app.services.text_generation import reserve_text_budget, settle_text_budget
 from app.services.text_provider import MODEL, RESULTS, cost_micros, current_price, task_instructions
+from app.services.video_prompt_result import VideoPromptResult
 from conftest import FRONTEND_ORIGIN, PRODUCT_ROOT, LiveService, stop_process
 from test_api import create_project, error_code, registered_client, scene_id
 from test_generation_canvas import connection, node, save_canvas
@@ -357,7 +358,8 @@ def test_each_text_task_has_deterministic_instructions_and_schema():
     assert set(RESULTS) == {"text", "summary", "character", "prop", "scene", "plot", "shot", "translate", "image_prompt", "video_prompt"}
     for task, schema in RESULTS.items():
         instructions = task_instructions(task)
-        assert json.dumps(schema.model_json_schema(), ensure_ascii=False) in instructions
+        provider_schema = VideoPromptResult if task == "video_prompt" else schema
+        assert json.dumps(provider_schema.model_json_schema(), ensure_ascii=False) in instructions
         assert "禁止调用工具" in instructions and "【文本N】" in instructions
 
 

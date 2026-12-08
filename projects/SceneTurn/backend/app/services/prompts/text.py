@@ -1,6 +1,6 @@
 PROMPT_VERSION = "sceneturn-text-2026-12-03-creative-skills"
 CHARACTER_SHEET_PROMPT_VERSION = "sceneturn-text-2026-12-04-character-skin"
-VIDEO_PROMPT_VERSION = "sceneturn-text-2026-12-04-sd25-skin"
+VIDEO_PROMPT_VERSION = "sceneturn-video-2026-12-08-structured-shots"
 LEGACY_PROFESSIONAL_PROMPT_VERSION = "openfmv-text-2026-11-13-professional"
 
 

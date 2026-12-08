@@ -43,7 +43,7 @@ def video_prompt_mode(payload: dict) -> str:
     return "frames" if options.get("firstFrameNodeId") else options.get("videoInputMode") or "text"
 
 
-def freeze_prompt_review(payload: dict, source: dict, composition: dict) -> None:
+def freeze_prompt_review(payload: dict, source: dict, composition: dict, *, structured_video: bool = True) -> None:
     metadata = source.get("metadata", {})
     if payload["task"] != "video_prompt" and metadata.get("generationMode") in ("text", "image") and metadata.get("dramaTask"):
         composition["composerTask"] = metadata["dramaTask"]
@@ -63,10 +63,13 @@ def freeze_prompt_review(payload: dict, source: dict, composition: dict) -> None
         composition["inlineVideoRewrite"] = {"videoPromptAppliedContext": media_prompt_applied_context(composition["inputs"], metadata)}
     assets = prompt_assets(requested_media(payload.get("videoPromptInputs") or {}), composition["inputs"])
     composition["videoPromptAssets"] = assets
+    seconds = metadata.get("seconds") or (5 if "inlineVideoRewrite" in composition else None)
+    if structured_video and str(seconds).isdigit() and 1 <= int(seconds) <= 30:
+        composition["videoPromptSeconds"] = int(seconds)
     check_source_references(payload["prompt"], assets)
 
 
-def model_input(payload: dict, source: dict, composition: dict, image_count: int, *, apply_current_material_guidance: bool = True) -> str:
+def model_input(payload: dict, source: dict, composition: dict, image_count: int, *, apply_current_material_guidance: bool = True, structured_video: bool = True) -> str:
     if payload["task"] == "translate":
         return payload["prompt"]
     if payload["task"] not in MEDIA_PROMPT_TASKS:
@@ -113,12 +116,16 @@ def model_input(payload: dict, source: dict, composition: dict, image_count: int
             instructions.append("本次肤色以文字为依据：已明确指定的颜色保留在对应部位，未给出肤色时只写可见的皮肤表面、纹理与反光。")
     if payload["task"] == "video_prompt":
         duration = source.get("metadata", {}).get("seconds")
+        if structured_video:
+            duration = composition.get("videoPromptSeconds", duration)
         if str(duration).isdigit() and 1 <= int(duration) <= 30:
             instructions.append(f"当前画布中本段时长为 {duration} 秒，供安排动作密度。")
         if apply_current_material_guidance:
             bindings = [f"{item['reference']}作为{item['role']}。" for item in references if item.get("role") in {"首帧", "尾帧"}]
             if bindings:
-                instructions.append("成片正文以画布已确定的素材用途开头，完整保留下列绑定句：\n" + "".join(bindings))
+                binding_instruction = ("在 assets 字段逐项保留下列绑定句：\n" if structured_video else
+                                       "成片正文以画布已确定的素材用途开头，完整保留下列绑定句：\n")
+                instructions.append(binding_instruction + "".join(bindings))
             instructions.append("从本镜原文与已连接资料中确定实际出场的人物、道具、地点和动作，依照本镜的起点和结束状态写完整正文。"
                                 "交稿时逐句核对物件和剧情的来源，示例只供参考描述方法。")
     return "\n\n".join(instructions)

@@ -24,7 +24,8 @@ from app.services.prompt_body_validation import media_prompt_error
 from app.services.prompt_review import apply_reviewed_prompt
 from app.services.generation import COMPOSER_REFERENCE, _canvas_composition, digest
 from app.services.projects import get_operation, iso_timestamp, lock_write, record_project_version, require_project, require_revision, save_operation
-from app.services.prompts.text import text_prompt_version
+from app.services.prompts.text import VIDEO_PROMPT_VERSION, text_prompt_version
+from app.services.video_prompt_result import VideoPromptResult
 from app.services.text_provider import RESULTS, TITLES, Completion, TextProviderFailure, complete_text, cost_micros, current_price, task_instructions
 from app.services.providers import freeze_selection, frozen_key, profile, project_defaults
 from app.services.qwen import complete_qwen, endpoint as qwen_endpoint, request_body as qwen_request_body
@@ -35,7 +36,7 @@ def text_view(job: TextGeneration) -> dict:
     return {
         "id": job.id, "projectId": job.project_id, "sceneId": job.scene_id, "sourceNodeId": job.source_node_id,
         "outputNodeId": job.output_node_id, "task": job.task, "projectRevision": job.project_revision,
-        "status": job.status, "input": inputs, "result": job.result_json, "outputText": job.output_text,
+        "status": job.status, "input": job.input_json, "result": job.result_json, "outputText": job.output_text,
         "partialText": job.partial_text, "provider": job.provider, "model": job.model,
         "remoteRequestId": job.remote_request_id, "inputTokens": job.input_tokens, "outputTokens": job.output_tokens,
         "totalTokens": job.total_tokens, "cacheHitTokens": usage.get("prompt_cache_hit_tokens", 0),
@@ -301,19 +302,32 @@ def _format_result(task: str, parsed: dict) -> str:
     return f"{TITLES[task]}\n{parsed['text']}" if task in TITLES else parsed["text"]
 
 
-def parse_text_completion(task: str, source_prompt: str, response: Completion, composition: dict | None = None) -> tuple[dict | None, str | None, tuple[str, str] | None]:
-    choice = response.choices[0]
-    if choice.finish_reason != "stop" or choice.message.tool_calls:
-        return None, None, ("TEXT_RESULT_INCOMPLETE", "供应商没有返回完整的纯文本结果，真实Token和费用已记录")
+def parse_text_result(task: str, source_prompt: str, raw: str, composition: dict) -> tuple[dict | None, str | None, tuple[str, str] | None]:
     try:
-        result = RESULTS[task].model_validate_json(choice.message.content or "").model_dump()
+        if task == "video_prompt" and composition.get("promptVersion") == VIDEO_PROMPT_VERSION:
+            video = VideoPromptResult.model_validate_json(raw)
+            duration = composition.get("videoPromptSeconds")
+            if duration is not None and video.shots[-1].end != duration:
+                return None, None, ("VIDEO_PROMPT_DURATION_CHANGED", "镜头时间段须覆盖画布指定的完整时长")
+            if error := media_prompt_error(task, video.assets, source_prompt, composition):
+                return None, None, error
+            result = RESULTS[task].model_validate({"text": video.render()}).model_dump()
+        else:
+            result = RESULTS[task].model_validate_json(raw).model_dump()
     except ValidationError:
         return None, None, ("TEXT_RESULT_INVALID", "真实文本结果未通过结构校验，原始输出及Token费用继续保留")
     if task == "translate" and Counter(COMPOSER_REFERENCE.findall(result["text"])) != Counter(COMPOSER_REFERENCE.findall(source_prompt)):
         return None, None, ("TEXT_REFERENCE_CHANGED", "译文中的素材引用发生变化，已保留原提示词")
-    if error := media_prompt_error(task, result.get("text", ""), source_prompt, composition or {}):
+    if error := media_prompt_error(task, result.get("text", ""), source_prompt, composition):
         return None, None, error
     return result, _format_result(task, result), None
+
+
+def parse_text_completion(task: str, source_prompt: str, response: Completion, composition: dict | None = None) -> tuple[dict | None, str | None, tuple[str, str] | None]:
+    choice = response.choices[0]
+    if choice.finish_reason != "stop" or choice.message.tool_calls:
+        return None, None, ("TEXT_RESULT_INCOMPLETE", "供应商没有返回完整的纯文本结果，真实Token和费用已记录")
+    return parse_text_result(task, source_prompt, choice.message.content or "", composition or {})
 
 
 def text_quality_issues(task: str, result: dict) -> list[str]:

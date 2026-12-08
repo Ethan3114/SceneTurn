@@ -152,7 +152,10 @@ BEGIN
         OR coalesce(p_frozen_input ->> 'maxTokens', '') !~ '^[0-9]{1,5}$'
         OR (p_frozen_input - ARRAY['inputCompositionVersion','sourcePrompt','prompt','inputs','outputNodeId',
             'request','messages','maxTokens','maxAttempts','promptVersion','inputTokenUpperBound','providerRevision','price',
-            'reviewInputDigest','videoPromptAssets','imagePromptKind','inlineImageRewrite','inlineVideoRewrite']) <> '{}'::jsonb
+            'reviewInputDigest','videoPromptAssets','videoPromptSeconds','imagePromptKind','inlineImageRewrite','inlineVideoRewrite']) <> '{}'::jsonb
+        OR ((p_frozen_input ? 'videoPromptSeconds') AND (
+            p_task <> 'video_prompt' OR jsonb_typeof(p_frozen_input -> 'videoPromptSeconds') IS DISTINCT FROM 'number'
+            OR (p_frozen_input ->> 'videoPromptSeconds') !~ '^([1-9]|[12][0-9]|30)$'))
         OR (p_frozen_input ? 'inlineImageRewrite') IS DISTINCT FROM (v_inline AND p_task = 'image_prompt')
         OR (p_frozen_input ? 'inlineVideoRewrite') IS DISTINCT FROM (v_inline AND p_task = 'video_prompt') THEN
         RAISE SQLSTATE 'PT422' USING MESSAGE = 'TEXT_REQUEST_INVALID';
