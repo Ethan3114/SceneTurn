@@ -7,7 +7,9 @@
   --exp-text: #f4f4f7;
   --exp-muted: #b1b4c4;
   --exp-accent: #bbc4ff;
-  min-height: 100dvh;
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
   background: var(--exp-bg);
   color: var(--exp-text);
   color-scheme: dark;
@@ -72,7 +74,7 @@
 .experience-pagination span { margin-inline-end: auto; }
 .experience-error, .experience-admin [data-state='failed'], .experience-admin [data-state='stopped'] { color: #f7ce91; }
 .experience-admin [data-state='running'] { color: var(--exp-accent); }
-.experience-drawer { position: fixed; inset: 0 0 0 auto; width: min(508px, 100vw); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 24px 28px; border: 0; border-inline-start: 1px solid var(--exp-border); background: var(--exp-card); color: var(--exp-text); }
+.experience-drawer { position: fixed; inset: 0 0 0 auto; width: min(508px, 100vw); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 24px 28px; overflow-y: auto; overscroll-behavior-y: contain; border: 0; border-inline-start: 1px solid var(--exp-border); background: var(--exp-card); color: var(--exp-text); }
 .experience-drawer::backdrop { background: rgb(10 10 15 / 66%); }
 .experience-drawer-head { display: flex; justify-content: space-between; align-items: center; padding-bottom: 16px; border-bottom: 1px solid var(--exp-border); }
 .experience-drawer h3 { margin-block: 25px 10px; font-size: 24px; }
