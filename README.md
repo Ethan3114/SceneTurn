@@ -6,7 +6,7 @@
   <p>
     <a href="https://sceneturn.ethan-g.online/zh-CN#trial"><strong>试玩《潮汐尽头》 ↗</strong></a>
     &nbsp;·&nbsp;
-    <a href="#在素材画布上做一段纸艺短片">看素材生成过程</a>
+    <a href="#video-prompt">看马尔福项目的生成实测</a>
     &nbsp;·&nbsp;
     <a href="https://sceneturn.ethan-g.online/zh-CN/projects">进入创作台 ↗</a>
   </p>
@@ -23,72 +23,74 @@
 
 ![《潮汐尽头》网页播放器停在电力抉择处，画面上出现「点亮信标」和「关闭闸门」两个选项](projects/SceneTurn/frontend/public/sceneturn/home/player.webp)
 
-## 这样的互动影片怎么做
+<a name="video-prompt"></a>
 
-### 在素材画布上做一段纸艺短片
+## 一句话生成逐秒视频提示词
 
-木桌上，一只红纸船慢慢折成蓝纸鹤，接着变成黄纸风车，最后收拢成绿纸盒。这段短片只用了四张生成图。相邻两个镜头共用一张图，就能把三个变化接起来。
+《马尔福》里，Vera 和 Evan 在黄昏沿着潮水线走。一个浪头涌上来，Vera 脚下一滑。Evan 伸手扶住她，她挣开，转身时却露出一点笑意。创作者在视频节点输入了这样一句话。
 
-登录创作台，打开项目里的 **素材 → 生成素材 → 手动编辑画布**。从一张卡片的右侧拖到另一张卡片的左侧，就能把前者的文字、图片或视频交给后者使用。下图是第一镜的画布，点击可以放大查看连线。
+> 这是男女主和场景图，我现在要生成一个15秒的视频，主要就是在海边男女主沿着海边走，其中包含一个镜头是海浪过来女主踉跄了一下，男主去扶，抓住了胳膊，但女主假傲娇，挣开转身嘴角带笑
 
-![第一镜的素材画布，脚本拆出的镜头文字连到图片和视频节点，纸船与纸鹤的画面也接入视频节点](projects/SceneTurn/docs/readme/materials/workflow-overview.webp)
+视频节点连接并选用了以下三张图。点击四角星，`sd25-pe` 让文字模型读取图片内容，为每张图写明本镜用途，并将动作拆成 **15 条、每条 1 秒的拍摄安排**。改写直接回填到节点原输入框。这次只把对白语言从中文改成英文，其余正文随三张图一起提交给 HappyWan。
 
-#### 脚本节点 · 把动作拆成镜头
+| 图 1 · Vera 黄裙定妆 | 图 2 · Evan 衬衫定妆 | 图 3 · 黄昏海滩 |
+| --- | --- | --- |
+| ![Vera 的浅黄色服装、头肩特写和三面全身定妆](projects/SceneTurn/docs/readme/malfoy/vera-video-reference.jpg) | ![Evan 的眼镜、蓝灰衬衫和全身造型](projects/SceneTurn/docs/readme/malfoy/evan-video-reference.jpg) | ![有橙粉云层、湿沙反光与浪花的黄昏海滩参考图](projects/SceneTurn/docs/readme/malfoy/beach-video-reference.jpg) |
 
-在「添加节点」里选择「脚本」。选择「剧本生成分镜脚本」，就能把故事梗概连到脚本生成器，再写下拆镜要求，例如「分成三个镜头，每镜两秒，标出起始画面和结束画面」。手头有角色图时，也可以从「角色生成分镜脚本」开始。
+成稿先锁定三份资产，再写光线、表演和逐秒镜头。第 4–5 秒用低机位拍浪花漫过脚踝，第 7–8 秒用中近景拍手指托住上臂，第 12–13 秒用特写拍她转开后的笑意。末尾补上环境音、对白语言和字幕要求。[阅读实际提交的完整提示词](projects/SceneTurn/docs/readme/malfoy/video-prompt.txt) · [查看 sd25-pe 规则与示例](projects/SceneTurn/backend/app/services/prompts/sd25-pe/SKILL.md)
 
-![左侧是纸艺故事梗概，连线右侧是脚本生成器和拆镜要求](projects/SceneTurn/docs/readme/materials/script-node.webp)
+### HappyWan 与 Google Flow 成片
 
-已经想好怎么拍，也可以点击「自己编写分镜脚本」。下面这张表按现有成片整理，第一镜写的是「红色纸船展开，折成一只蓝色纸鹤」，时长 2 秒，固定机位。接下来，图片节点要确定纸船和纸鹤各长什么样，视频节点要表现从船到鹤的折叠过程。
+两条片段均取第 **1、5、9、13 秒**，按左上、右上、左下、右下排列。可以查看两位角色的造型、海滩光线，以及踉跄、扶稳和转身这几段动作在成片中的呈现。
 
-![纸艺分镜表，逐镜填写时长、画面和动作](projects/SceneTurn/docs/readme/materials/storyboard.webp)
+| SceneTurn → HappyWan | Google Flow |
+| --- | --- |
+| [![HappyWan 成片按时间排列的四张截图](projects/SceneTurn/docs/readme/malfoy/happywan-frames.jpg)](projects/SceneTurn/docs/readme/malfoy/happywan.mp4?raw=1) | [![Google Flow 成片按时间排列的四张截图](projects/SceneTurn/docs/readme/malfoy/google-flow-frames.jpg)](projects/SceneTurn/docs/readme/malfoy/google-flow.mp4?raw=1) |
+| **15.04 秒 · 854 × 480** · 逐秒提示词、三张参考图。[观看 MP4](projects/SceneTurn/docs/readme/malfoy/happywan.mp4?raw=1) | **14.93 秒 · 1920 × 1080** · 同题材的独立成片。[观看 MP4](projects/SceneTurn/docs/readme/malfoy/google-flow.mp4?raw=1) |
 
-#### 图片节点 · 给每个动作选定起点和终点
+HappyWan 的任务记录可核对到提示词、参考图顺序和实际输出。Google Flow 只有成片，原提示词、参考图和模型版本未记录。两条片段用于观察画面与表演，无法单独衡量提示词带来的差异。
 
-在分镜表的「准备资产」中勾选镜头，点击「生成分镜图」。画布会把这一镜的文字连到图片生成节点。还可以像下图一样接入参考图，要求模型保留折痕、木桌和侧光。想让 AI 润色画面要求时，点击四角星「改写提示词」，改写结果会填回同一个输入框，可以继续编辑。选好模型和图片规格后，点击向上箭头「生成图片」，就会使用框里的文字和已连接的参考图开始生成。已有合适的图片，也可以直接在分镜表中选用。
+## 同一个 Vera，为什么会生成不同的角色图
 
-手动添加图片节点时，先在规格旁选择「角色图」「道具图」「场景图」或「分镜图」。例如，为纸鹤制作不同镜头共用的外观参考，选择「道具图」，再点击四角星按道具用途润色提示词。手动添加文本节点时，在模型旁选择「通用写作」、剧本创作、角色画像等用途。保存画布后，再次打开节点仍能看到所选用途和草稿。
+| 个人 Codex · 直接生成 | 个人 Codex · 只要求全身三视图 |
+| --- | --- |
+| ![Vera 直接换装的图册，人物周围有标题、纹章和额外的服饰道具细节](projects/SceneTurn/docs/readme/malfoy/vera-codex-direct.jpg) | ![Vera 的正、侧、背三面全身图，画面没有头肩特写](projects/SceneTurn/docs/readme/malfoy/vera-three-views.jpg) |
+| 这次直接用角色参考图做学院制服换装，背景和版式没有锁定。结果加入了标题、纹章和道具展示，像一张设定海报，取用统一的角色参考时还需要裁切。 | 指定中性影棚和三个全身角度后，轮廓、裙摆和鞋子更容易查看。头肩特写未写进任务，眼睛、脸型和皮肤细节在整张图上仍太小。 |
 
-![红纸船和蓝纸鹤两张参考图连到同一个图片节点，面板中显示缩略图、画面要求和生成设置](projects/SceneTurn/docs/readme/materials/image-node.webp)
+| 个人 Codex · 角色图规则 | 商汤 · 同份角色图提示词 |
+| --- | --- |
+| ![Vera 学院制服的头肩特写及同造型正、侧、背面全身视图](projects/SceneTurn/docs/readme/malfoy/vera-codex-sheet.jpg) | ![商汤依同份提示词生成的 Vera 学院制服角色设定图](projects/SceneTurn/docs/readme/malfoy/vera-sensetime-sheet.jpg) |
+| 将「头肩特写 + 正侧背全身」写进同一张图的布局，统一背景、灯光、鞋底基线和配饰位置。 | 保留同一份提示词和参考图，直接查看两种模型分别如何处理脸型、肤色、发型和制服细节。 |
 
-![图片节点底部的四角星用于改写提示词，向上箭头用于生成图片](projects/SceneTurn/docs/readme/materials/image-actions.png)
-
-| 第一镜首帧 | 第一镜尾帧／第二镜首帧 | 第二镜尾帧／第三镜首帧 | 第三镜尾帧 |
-| --- | --- | --- | --- |
-| ![木桌上的红色纸船](projects/SceneTurn/docs/readme/materials/frame-1.webp) | ![木桌上的蓝色纸鹤](projects/SceneTurn/docs/readme/materials/frame-2.webp) | ![木桌上的黄色纸风车](projects/SceneTurn/docs/readme/materials/frame-3.webp) | ![木桌上的绿色纸盒](projects/SceneTurn/docs/readme/materials/frame-4.webp) |
-
-#### 视频节点 · 让两个画面之间发生变化
-
-为各镜选好分镜图后，点击「分镜转视频」。第一镜的视频节点同时接收本镜动作说明、红纸船首帧和蓝纸鹤尾帧。选择「首尾帧」模式，点击四角星「改写视频提示词」，`sd25-pe` 会将改写结果填回输入框。也可以直接使用手写提示词。核对两张图的顺序、时长、分辨率和费用后，点击向上箭头「生成视频」提交。第二镜接着使用**同一张蓝纸鹤**作为首帧，所以前一镜停下的位置就是下一镜开始的位置。下图左边是第一镜播放到 1.1 秒时的画面，右边是这一镜的设置。
-
-在多素材参考模式中，DeepSeek Flash 会收到每张图和对应编号，逐项写明画面内容及用途。人物姓名沿用创作者明确给出的对应关系。
-
-素材工作台也能制作人物定妆图、场景图和道具图，每个镜头可以直接引用已选用的原图。[查看 15 套创作规则、适用环节与提示词示例](projects/SceneTurn/docs/设计参考/素材生成Skill/选型清单.md)
-
-![视频生成节点显示首帧与尾帧参考，以及镜头文字和视频参数](projects/SceneTurn/docs/readme/materials/video-node.webp)
-
-#### 成片 · 把三个镜头连起来
-
-视频生成完成后，把三个视频结果按镜头顺序连到「智能剪辑」节点。打开「素材混剪」，可以逐段预览，调整顺序和裁切范围。确认后点击「导出到画布」，画布上就会出现一个可以直接播放和下载的成片节点。
-
-![素材混剪窗口列出纸船、纸鹤和纸风车的三个镜头，播放器可预览选中的片段](projects/SceneTurn/docs/readme/materials/editing.webp)
-
-这是从这次画布中导出的短片，全长约 **6 秒**。
-
-![纸艺短片的实际生成画面，木桌上的红纸船依次变成蓝纸鹤、黄纸风车和绿纸盒](projects/SceneTurn/docs/readme/materials/finished-preview.webp)
-
-[下载 720p 纸艺短片（MP4）](projects/SceneTurn/docs/readme/materials/finished.mp4?raw=1)
-
-选中成片，点击「加入场景时间线」，就可以继续剪辑，或给它加上观众能按的按钮。
+角色图锁定的是**干净的定妆环境**。拍摄海边场景时，再把定妆图和黄昏海滩分别连入视频节点，清楚区分人物外观与场景光线。[Vera 原始定妆参考](projects/SceneTurn/docs/readme/malfoy/vera-reference.jpg) · [查看角色图与其他创作规则](projects/SceneTurn/docs/设计参考/素材生成Skill/选型清单.md)
 
 <details>
-<summary>查看成片节点和「第一幕」的场景时间线</summary>
+<summary>查看零参考图的肤色实验</summary>
 
-![画布中，三段视频接入智能剪辑节点，导出的成片在旁边播放](projects/SceneTurn/docs/readme/materials/output-node.webp)
+给商汤输入脸型、体态、四视图和从原图提取的双颊色值，参考图数量为 **0**。这张实验图的肤色明度接近原图，仍偏红黄。色值能把「冷白」变成更具体的约束，验收时仍要看同一处肤色、脸型和饰品有没有变化。
 
-![纸艺成片已加入第一幕的场景时间线，播放头停在 3.52 秒](projects/SceneTurn/docs/readme/materials/scene-timeline.webp)
+![Vera 的零参考图文生图结果，含头肩特写和正侧背全身视图](projects/SceneTurn/docs/readme/malfoy/vera-textonly.jpg)
 
 </details>
+
+## 素材画布如何把它们接起来
+
+```mermaid
+flowchart LR
+    A["脚本节点｜拆镜并写清动作"]
+    B["角色图节点｜输出可复用定妆"]
+    C["场景图或原图｜固定海滩与光线"]
+    D["视频节点｜选参考图和时长"]
+    E["四角星｜逐秒改写，回填正文"]
+    F["生成箭头｜提交正文与参考图"]
+    G["视频结果｜加入剪辑或场景时间线"]
+    A --> D
+    B --> D
+    C --> D
+    D --> E --> F --> G
+```
+
+在「素材 → 生成素材」打开手动画布。脚本节点可以拆镜，图片节点根据用途制作角色、场景、道具或分镜图。已有的原图可以直接接入节点。多图任务把选中的参考图连给视频节点。需要固定开头和结尾时，选择「首尾帧」，相邻镜头可以共用同一张边界图。多段视频进入「智能剪辑」后可以排列、裁切，再导出到画布或加入剧情场景。
 
 ### 在画布上分出两条路
 
