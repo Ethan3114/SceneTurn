@@ -19,7 +19,7 @@ from app.core.errors import AppError
 from app.core.security import decode_secret
 from app.db import json_array_items, poll_worker_database
 from app.image_models import ImageJob
-from app.models import Asset, Budget, Canvas, Generation, Operation, Project, ProviderSettings, TextGeneration
+from app.models import Asset, Budget, Canvas, Generation, Operation, Project, ProjectExperienceEvent, ProviderSettings, TextGeneration
 from app.services import canvas_video_inputs
 from app.services.prompt_body_validation import check_source_references
 from app.services.prompt_review import apply_reviewed_prompt
@@ -850,6 +850,8 @@ def _confirm_locked_generation(session: Session, generation: Generation, owner_i
     if reserved.rowcount != 1:
         session.rollback()
         raise AppError(402, "BUDGET_EXCEEDED", "本次生成将超过累计验证预算，已停止新增收费请求")
+    if settings.analytics_admin_user_id and owner_id != settings.analytics_admin_user_id:
+        session.add(ProjectExperienceEvent(owner_id=owner_id, project_id=project.id, event="submitted", operation_id=f"video:{generation.id}"))
     session.commit()
     session.refresh(generation)
     return generation

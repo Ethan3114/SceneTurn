@@ -20,6 +20,7 @@ class Credentials(WireModel):
 class UserView(WireModel):
     id: str
     email: str
+    can_view_analytics: bool = False
 
 
 class UserResult(WireModel):

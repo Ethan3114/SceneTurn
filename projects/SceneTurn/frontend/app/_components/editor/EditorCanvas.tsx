@@ -17,6 +17,7 @@ import { useShallow } from 'zustand/react/shallow';
 import '@xyflow/react/dist/style.css';
 
 import { useProjectSessionStore } from '@/app/_features/project-session/store';
+import { useProjectExperience } from '@/app/_hooks/useProjectExperience';
 import { usePlayerStore } from '@/app/_store/usePlayerStore';
 import { useEditorStore } from '../../_store/useEditorStore';
 import { AppNode, NodeType, AppEdge, SceneTurnAsset } from '../../_types';
@@ -128,6 +129,7 @@ const EditorContent = ({ projectId }: { projectId?: string | null }) => {
   );
 
   const [isInitialized, setIsInitialized] = React.useState(false);
+  useProjectExperience(projectId, 'editor', isInitialized && projectId === currentProjectId);
 
   React.useEffect(() => {
     if (projectId && projectId !== currentProjectId) {

@@ -48,4 +48,4 @@ def current_user(request: Request, session: Session = Depends(get_db)) -> UserVi
     user = session.get(User, stored.user_id)
     if user is None:
         raise AppError(401, "AUTH_REQUIRED", "请重新登录")
-    return UserView(id=user.id, email=user.email)
+    return UserView(id=user.id, email=user.email, can_view_analytics=user.id == settings.analytics_admin_user_id)

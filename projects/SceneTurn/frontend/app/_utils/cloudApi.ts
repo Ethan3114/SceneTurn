@@ -11,7 +11,7 @@ export class ApiError extends Error {
   }
 }
 
-const userSchema = z.object({ id: z.string(), email: z.string().email() });
+const userSchema = z.object({ id: z.string(), email: z.string().email(), canViewAnalytics: z.boolean().optional() });
 export type CloudUser = z.infer<typeof userSchema>;
 export interface CanvasSnapshot {
   sceneId: string;

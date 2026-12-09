@@ -140,6 +140,17 @@ class ProjectVersion(Base):
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
 
 
+class ProjectExperienceEvent(Base):
+    __tablename__ = "project_experience_events"
+    __table_args__ = (UniqueConstraint("owner_id", "operation_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    operation_id: Mapped[str] = mapped_column(String(80))
+    event: Mapped[str] = mapped_column(String(24))
+    created_at: Mapped[float] = mapped_column(Float, default=time.time)
+
+
 class Canvas(Base):
     __tablename__ = "canvases"
     __table_args__ = (UniqueConstraint("project_id", "scene_id"),)

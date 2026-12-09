@@ -57,6 +57,7 @@ export function WorkspaceShell({ user, title, children, canvas = false, monochro
       <header><h2>账户</h2><button className="fmv-project-action" type="button" popoverTarget={accountPopover} popoverTargetAction="hide">关闭</button></header>
       <p>{user.email}</p>
       <Link href={getLocalizedPath(locale, '/settings/models')} className="fmv-project-action"><Settings2 size={16} aria-hidden="true" />模型设置</Link>
+      {user.canViewAnalytics && <Link href={getLocalizedPath(locale, '/admin')} className="fmv-project-action" data-testid="admin-entry">管理后台</Link>}
       <button type="button" className="fmv-project-action" data-testid="logout" onClick={endSession}><LogOut size={16} aria-hidden="true" />退出登录</button>
     </section>
     {error && <p role="alert" className="fmv-error">{error}</p>}

@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     text_timeout: float = Field(default=600, ge=5, le=600)
     text_max_output_tokens: int = Field(default=32768, ge=64, le=32768)
     text_admin_email: str = ""
+    analytics_admin_user_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$")
+    analytics_excluded_user_ids: str = Field(default="", pattern=r"^(?:[0-9a-f-]{36}(?:,[0-9a-f-]{36})*)?$")
     comfy_trusted_audio_nodes: str = ""
 
     @classmethod

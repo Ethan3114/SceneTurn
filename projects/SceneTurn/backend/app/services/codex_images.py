@@ -13,9 +13,10 @@ from sqlalchemy.orm import Session
 from app.agent_models import AgentRun
 from app.codex_image_models import CodexImageJob
 from app.connection_models import CodexConnection
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.image_models import ImageJob
-from app.models import Asset
+from app.models import Asset, ProjectExperienceEvent
 from app.services.connections import ONLINE_WINDOW_SECONDS, assert_connection_active
 from app.services.canvas_images import bind_output
 from app.services.durable_files import persist_file
@@ -89,6 +90,9 @@ def confirm_job(session: Session, owner_id: str, project_id: str, identifier: st
     if require_project(session, project_id, owner_id).revision != job.input_json["projectRevision"]:
         raise AppError(409, "REVISION_CONFLICT", "项目已有编辑，请重新核对当前图片任务")
     job.connection_id, job.status, job.updated_at = connection.id, "queued", time.time()
+    analytics_admin = get_settings().analytics_admin_user_id
+    if analytics_admin and analytics_admin != owner_id:
+        session.add(ProjectExperienceEvent(owner_id=owner_id, project_id=project_id, event="submitted", operation_id=f"codex:{job.id}"))
     job.result_json = {"accountUsageConfirmedAt": time.time(), "costStatus": "personal_account_unknown"}
     save_operation(session, owner_id, project_id, body["operationId"], "codex.image.confirm", payload, {"jobId": job.id})
     session.commit()

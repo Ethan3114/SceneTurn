@@ -12,12 +12,15 @@ import { getLocalizedPath } from '@/app/_utils/localePaths';
 import PlayerOverlay from '@/app/_components/player/PlayerOverlay';
 import { getCloudProject } from '@/app/_utils/cloudApi';
 import { getTransfer, type ProjectTransfer } from '@/app/_utils/transferApi';
+import { useProjectExperience } from '@/app/_hooks/useProjectExperience';
 
 function FixedVersionPlayer({ projectId, versionId }: { projectId: string; versionId: string }) {
   const locale = useLocale();
   const [version, setVersion] = useState<ProjectTransfer | null>(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const [frameReady, setFrameReady] = useState(false);
+  useProjectExperience(projectId, 'play', frameReady && version?.projectId === projectId);
   useEffect(() => {
     let active = true;
     void getTransfer(versionId).then((value) => {
@@ -40,7 +43,7 @@ function FixedVersionPlayer({ projectId, versionId }: { projectId: string; versi
       </nav>
     </header>
     {error ? <div className="m-auto max-w-lg p-6"><p role="alert" className="mb-4 text-red-200">{error}</p><Link href={getLocalizedPath(locale, '/account')} className="underline">前往登录</Link></div> : version?.previewUrl ?
-      <iframe key={attempt} data-testid="web-game-frame" className="min-h-0 w-full flex-1 border-0" src={version.previewUrl} title="互动游戏" allow="autoplay; fullscreen" /> : <p role="status" className="m-auto p-6">正在加载游戏…</p>}
+      <iframe key={attempt} data-testid="web-game-frame" className="min-h-0 w-full flex-1 border-0" src={version.previewUrl} title="互动游戏" allow="autoplay; fullscreen" onLoad={() => setFrameReady(true)} /> : <p role="status" className="m-auto p-6">正在加载游戏…</p>}
   </main>;
 }
 
@@ -89,6 +92,7 @@ function CurrentProjectPlayer({ projectId }: { projectId: string }) {
       router.push(getLocalizedPath(locale, '/projects'));
     }
   }, [initialized, isPlaying, error, locale, router]);
+  useProjectExperience(projectId, 'play', initialized && isPlaying && !error);
 
   return (
     <div className="flex h-full w-full items-center justify-center overflow-hidden bg-black">

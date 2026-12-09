@@ -1,0 +1,102 @@
+.experience-admin, .experience-blocked {
+  --exp-bg: #101014;
+  --exp-rail: #15151b;
+  --exp-card: #1a1b22;
+  --exp-raised: #22232d;
+  --exp-border: #343643;
+  --exp-text: #f4f4f7;
+  --exp-muted: #b1b4c4;
+  --exp-accent: #bbc4ff;
+  min-height: 100dvh;
+  background: var(--exp-bg);
+  color: var(--exp-text);
+  color-scheme: dark;
+}
+.experience-blocked { padding: 32px; }
+.experience-blocked p { margin: 14px 0; }
+.experience-blocked a { color: var(--exp-accent); }
+.experience-admin :is(h1,h2,h3,h4) { margin: 0; line-height: 1.25; font-weight: 680; }
+.experience-admin :is(p,small) { color: var(--exp-muted); }
+.experience-top { display: flex; align-items: center; gap: 26px; min-height: 64px; padding: 0 28px; border-bottom: 1px solid var(--exp-border); background: var(--exp-rail); }
+.experience-top > span { color: var(--exp-muted); font-size: 14px; }
+.experience-top > :last-child { margin-inline-start: auto; }
+.experience-brand { font-size: 25px; font-weight: 700; letter-spacing: -0.035em; }
+.experience-layout { display: grid; grid-template-columns: 212px minmax(0, 1fr); min-height: calc(100dvh - 64px); }
+.experience-sidebar { display: flex; flex-direction: column; gap: 9px; padding: 24px 18px; background: var(--exp-rail); border-inline-end: 1px solid var(--exp-border); }
+.experience-sidebar p, .experience-sidebar small { padding: 8px 10px; font-size: 12px; }
+.experience-sidebar a { padding: 11px 14px; border-radius: 8px; background: var(--exp-raised); font-size: 14px; }
+.experience-sidebar .experience-current { background: var(--exp-accent); color: #161a34; font-weight: 650; }
+.experience-sidebar small { margin-top: 12px; border-top: 1px solid var(--exp-border); }
+.experience-content { display: grid; gap: 18px; align-content: start; max-width: 1600px; width: 100%; padding: 27px 34px; }
+.experience-page-heading { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 12px 24px; }
+.experience-page-heading p { margin-top: 7px; font-size: 13px; }
+.experience-page-heading h1 { font-size: 32px; }
+.experience-admin h2 { font-size: 19px; }
+.experience-card { min-width: 0; padding: 16px 20px; border: 1px solid var(--exp-border); border-radius: var(--radius-sceneturn-card, 14px); background: var(--exp-card); }
+.experience-button, .experience-admin input { min-height: 36px; padding: 7px 11px; border: 1px solid var(--exp-border); border-radius: 8px; background: var(--exp-raised); color: var(--exp-text); font-size: 13px; }
+.experience-button:hover:enabled, a.experience-button:hover { border-color: var(--exp-accent); }
+.experience-button:disabled { opacity: .55; }
+.experience-primary { background: var(--exp-accent); color: #161a34; font-weight: 650; }
+.experience-dates, .experience-search { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.experience-dates label { display: grid; gap: 4px; font-size: 11px; color: var(--exp-muted); }
+.experience-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+.experience-metrics span { color: var(--exp-muted); font-size: 12px; }
+.experience-metrics strong, .experience-step-summary > strong { display: block; font-size: 34px; line-height: 1.2; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }
+.experience-charts { display: grid; grid-template-columns: minmax(0, 2.6fr) minmax(232px, 1fr); gap: 16px; }
+.experience-funnel-captions, .experience-step { display: grid; grid-template-columns: 160px minmax(60px, 1fr) 64px 76px; gap: 7px; text-align: end; align-items: center; }
+.experience-funnel-captions { padding: 8px 10px 4px; font-size: 11px; color: var(--exp-muted); }
+.experience-funnel-captions > :first-child { grid-column: 3; }
+.experience-step { width: 100%; min-height: 42px; padding: 4px 10px; border-radius: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.experience-step:hover, .experience-step[aria-pressed='true'] { background: #262d4a; }
+.experience-step-name { display: flex; align-items: center; gap: 9px; text-align: start; }
+.experience-bar-area { display: grid; justify-items: center; }
+.experience-bar { height: 15px; border-radius: 4px; background: #8795e3; }
+.experience-step[aria-pressed='true'] .experience-bar { background: var(--exp-accent); }
+.experience-funnel-note, .experience-summary-note { margin-top: 13px; font-size: 12px; }
+.experience-step-summary > p:first-of-type { margin-top: 24px; font-size: 14px; }
+.experience-step-summary > strong { display: inline-block; margin-block: 6px; font-size: 39px; }
+.experience-step-summary > span { color: var(--exp-muted); font-size: 13px; }
+.experience-progress { height: 8px; overflow: hidden; margin-block: 11px 16px; background: var(--exp-raised); border-radius: 4px; }
+.experience-progress span { display: block; height: 100%; background: var(--exp-accent); }
+.experience-step-summary dl { display: grid; gap: 10px; font-size: 13px; }
+.experience-step-summary dl > div { display: flex; justify-content: space-between; gap: 8px; }
+.experience-step-summary .experience-primary { width: 100%; margin-top: 18px; }
+.experience-table-scroll { overflow: auto; margin-top: 15px; }
+.experience-accounts table { width: 100%; min-width: 620px; border-collapse: collapse; font-size: 13px; text-align: left; }
+.experience-accounts thead { color: var(--exp-muted); background: var(--exp-raised); }
+.experience-accounts :is(th,td) { padding: 12px 10px; border-bottom: 1px solid var(--exp-border); }
+.experience-accounts td:last-child { white-space: nowrap; }
+.experience-link { color: var(--exp-accent); font-weight: 650; }
+.experience-empty, .experience-foot { padding-top: 10px; font-size: 12px; }
+.experience-pagination { display: flex; align-items: center; gap: 8px; margin-top: 13px; color: var(--exp-muted); font-size: 12px; }
+.experience-pagination span { margin-inline-end: auto; }
+.experience-error, .experience-admin [data-state='failed'], .experience-admin [data-state='stopped'] { color: #f7ce91; }
+.experience-admin [data-state='running'] { color: var(--exp-accent); }
+.experience-drawer { position: fixed; inset: 0 0 0 auto; width: min(508px, 100vw); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 24px 28px; border: 0; border-inline-start: 1px solid var(--exp-border); background: var(--exp-card); color: var(--exp-text); }
+.experience-drawer::backdrop { background: rgb(10 10 15 / 66%); }
+.experience-drawer-head { display: flex; justify-content: space-between; align-items: center; padding-bottom: 16px; border-bottom: 1px solid var(--exp-border); }
+.experience-drawer h3 { margin-block: 25px 10px; font-size: 24px; }
+.experience-drawer p { margin-block: 12px; font-size: 13px; }
+.experience-last { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-block: 24px; background: var(--exp-raised); }
+.experience-last span:first-child { width: 100%; color: var(--exp-muted); font-size: 12px; }
+.experience-drawer ol { margin: 18px 0; padding-inline-start: 18px; border-inline-start: 1px solid var(--exp-border); }
+.experience-drawer li { position: relative; display: flex; justify-content: space-between; gap: 12px; min-height: 44px; font-size: 14px; }
+.experience-drawer li::before { position: absolute; inset-inline-start: -22px; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--exp-accent); content: ''; }
+.experience-drawer time { color: var(--exp-muted); }
+@media (max-width: 1100px) {
+  .experience-layout { grid-template-columns: 158px minmax(0, 1fr); }
+  .experience-content { padding: 24px; }
+  .experience-charts { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 650px) {
+  .experience-top { padding-inline: 12px; gap: 10px; }
+  .experience-brand { font-size: 20px; }
+  .experience-layout { grid-template-columns: minmax(0, 1fr); }
+  .experience-sidebar { flex-direction: row; align-items: center; padding: 8px 12px; border-inline-end: 0; }
+  .experience-sidebar :is(p,small) { display: none; }
+  .experience-content { padding: 15px 12px; }
+  .experience-card { padding-inline: 12px; }
+  .experience-metrics { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .experience-funnel-captions, .experience-step { grid-template-columns: 111px minmax(28px, 1fr) 48px 54px; padding-inline: 3px; gap: 4px; }
+  .experience-step-name { gap: 5px; font-size: 11px; }
+}
