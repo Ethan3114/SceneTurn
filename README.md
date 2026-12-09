@@ -4,21 +4,115 @@
   <p>在同一张画布上拆解剧本、制作角色图和场景图，把一句剧情改写为逐秒视频提示词。生成的片段可以剪进时间线，编排成观众可选择的剧情分支。</p>
 </div>
 
-## 一句话改写成结构化视频提示词
+## 视频提示词｜同一句剧情，3 段描述变成 15 条逐秒指令
 
-### 原始输入
+**原始输入**
 
 > 这是男女主和场景图，我现在要生成一个15秒的视频，主要就是在海边男女主沿着海边走，其中包含一个镜头是海浪过来女主踉跄了一下，男主去扶，抓住了胳膊，但女主假傲娇，挣开转身嘴角带笑
 
-### 视频节点收到的三张参考图
+<table>
+<thead>
+<tr>
+<th width="50%">早期改写 · 3 个时间段</th>
+<th width="50%">SceneTurn · 逐秒改写</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td valign="top">
+<pre><code>镜头 01｜0–5 秒｜中远景
+男女主并肩沿海水线慢慢往前走
+&#10;镜头 02｜5–9 秒｜中景
+女主脚下一滑，身体向一侧踉跄
+男主侧身伸手，
+一把抓住女主的上臂
+&#10;镜头 03｜9–15 秒｜近景
+转身时嘴角忍不住上扬</code></pre>
+</td>
+<td valign="top">
+<pre><code>镜头 03｜4–5 秒｜低角度中景
+海浪扑上沙滩，淹没女主的脚踝
+&#10;镜头 04｜6–7 秒｜中近景
+快速跟随男主前伸的手臂
+&#10;镜头 04｜7–8 秒｜中近景
+焦点落在男主的手指
+与女主手臂的接触上
+&#10;镜头 07｜12–13 秒｜特写
+嘴角向上弯起，露出一点笑意</code></pre>
+</td>
+</tr>
+<tr>
+<td>浪涌、脚滑和扶稳挤在同一个 4 秒段落。<code>@图片1</code> 被描述为双人参考。</td>
+<td>海浪漫过脚踝、伸手和手指接触分别有时间与机位。<code>@图片1</code> 从实际画面识别为 Vera 的单人定妆。</td>
+</tr>
+</tbody>
+</table>
+
+两栏均为同一句话的真实改写节选。早期稿只获得文字和参考图编号。当前版本点击四角星，`sd25-pe` 会读取三张图，生成 **8 个镜头、15 条逐秒指令**，并直接回填到视频节点。
+
+## 角色图｜同一张原图，换装展示与可复用定妆
+
+两张图使用同一张 Vera 原图和同一个个人 Codex 图像模型，任务都是生成学院制服造型。
+
+<table>
+<thead>
+<tr>
+<th width="50%">直接换装</th>
+<th width="50%">SceneTurn · 角色图规则</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td valign="top">
+<pre><code>基于当前的图片给到一个，
+穿霍格沃茨斯莱特林学院
+jk裙的三视图形象</code></pre>
+</td>
+<td valign="top">
+<pre><code>中性简洁的影棚背景
+左侧约三分之一放置主视角头肩特写
+右侧从左到右并排正面、严格90°侧面、
+背面三个等高全身像</code></pre>
+</td>
+</tr>
+<tr>
+<td valign="top"><img src="projects/SceneTurn/docs/readme/malfoy/vera-codex-direct.jpg" alt="直接换装的 Vera 图册，带标题、纹章、边框与道具展示"></td>
+<td valign="top"><img src="projects/SceneTurn/docs/readme/malfoy/vera-codex-sheet.jpg" alt="统一背景里的 Vera 定妆图，左侧头肩特写，右侧为正侧背全身视图"></td>
+</tr>
+<tr>
+<td>背景和版式由模型决定。标题、纹章、边框和道具混在图中，作为后续镜头的角色参考时还需要裁切。</td>
+<td>一张图同时交代五官、肤色、发型和全身服装。三个全身像使用同一影棚光线与脚底基线，可直接接入分镜和视频节点。</td>
+</tr>
+</tbody>
+</table>
+
+### 补充样例
+
+| 个人 Codex · 只要求全身三视图 | 商汤 · 复用定妆提示词 |
+| --- | --- |
+| ![Vera 正、侧、背三张全身视图，没有单独的头肩特写](projects/SceneTurn/docs/readme/malfoy/vera-three-views.jpg) | ![商汤生成的 Vera 定妆图，含头肩特写和正、侧、背全身视图](projects/SceneTurn/docs/readme/malfoy/vera-sensetime-sheet.jpg) |
+| 加入中性影棚后，轮廓、裙摆和鞋子更清楚。脸型和肤色仍只能从全身像辨认。 | 使用上面 Codex 定妆图的同一份提示词和参考图，可以直接比较两个模型对脸型、肤色和服装的处理。 |
+
+## 海边场景生成
+
+### 视频节点收到的角色图与场景图
 
 | 图 1 · Vera 黄裙定妆 | 图 2 · Evan 衬衫定妆 | 图 3 · 黄昏海滩 |
 | --- | --- | --- |
 | ![Vera 的浅黄色服装、头肩特写和三面全身定妆](projects/SceneTurn/docs/readme/malfoy/vera-video-reference.jpg) | ![Evan 的眼镜、蓝灰衬衫和全身造型](projects/SceneTurn/docs/readme/malfoy/evan-video-reference.jpg) | ![有橙粉云层、湿沙反光与浪花的黄昏海滩参考图](projects/SceneTurn/docs/readme/malfoy/beach-video-reference.jpg) |
 
-### 四角星改写后的完整输出
+### 成片预览
 
-点击视频节点的四角星，`sd25-pe` 让文字模型读取三张参考图，为每张图写明用途，并把一句剧情拆成 **8 个镜头、15 条逐秒指令**。改写结果直接回填到原输入框。
+生成 HappyWan 成片前，创作者将对白语言改为英文，随后点击向上箭头，把逐秒提示词和原来的三张参考图一起提交。
+
+| SceneTurn → HappyWan | Google Flow · 独立成片 |
+| --- | --- |
+| ![HappyWan 海边成片的循环预览](projects/SceneTurn/docs/readme/malfoy/happywan-preview.webp) | ![Google Flow 海边成片的循环预览](projects/SceneTurn/docs/readme/malfoy/google-flow-preview.webp) |
+| **15.04 秒 · 原片 854 × 480** | **14.93 秒 · 原片 1920 × 1080** |
+
+两个预览均为无声循环。Google Flow 样例的生成设置未知。
+
+### 逐秒改写的完整输出
 
 #### 资产锁定
 
@@ -54,34 +148,7 @@
 
 全片维持环境音：海浪有节奏地拍向沙滩，带着潮水退去时的泡沫声，远处有海鸥鸣叫。两人的对白用中文，声音自然，没有背景音乐，也没有字幕。
 
-### HappyWan 与 Google Flow 成片
-
-生成 HappyWan 成片前，创作者将对白语言改为英文，随后点击向上箭头，把提示词和原来的三张参考图一起提交。
-
-| SceneTurn → HappyWan | Google Flow |
-| --- | --- |
-| ![HappyWan 海边成片的循环预览](projects/SceneTurn/docs/readme/malfoy/happywan-preview.webp) | ![Google Flow 海边成片的循环预览](projects/SceneTurn/docs/readme/malfoy/google-flow-preview.webp) |
-| **15.04 秒 · 原片 854 × 480** | **14.93 秒 · 原片 1920 × 1080** |
-
-两个预览均为无声循环。Google Flow 样例的生成设置未知，成片可以并排观察人物造型、海滩光线和动作节奏。
-
-## 角色图生成与参考图复用
-
-以下是《马尔福》项目中 Vera 的生成记录。同一角色在不同版式约束下，会得到不同用途的素材。
-
-| 个人 Codex · 直接生成 | 个人 Codex · 只要求全身三视图 |
-| --- | --- |
-| ![Vera 直接换装的图册，人物周围有标题、纹章和额外的服饰道具细节](projects/SceneTurn/docs/readme/malfoy/vera-codex-direct.jpg) | ![Vera 的正、侧、背三面全身图，画面没有头肩特写](projects/SceneTurn/docs/readme/malfoy/vera-three-views.jpg) |
-| 这次直接用角色参考图做学院制服换装，背景和版式没有锁定。结果加入了标题、纹章和道具展示，像一张设定海报，取用统一的角色参考时还需要裁切。 | 指定中性影棚和三个全身角度后，轮廓、裙摆和鞋子更容易查看。头肩特写未写进任务，眼睛、脸型和皮肤细节在整张图上仍太小。 |
-
-| 个人 Codex · 角色图规则 | 商汤 · 同份角色图提示词 |
-| --- | --- |
-| ![Vera 学院制服的头肩特写及同造型正、侧、背面全身视图](projects/SceneTurn/docs/readme/malfoy/vera-codex-sheet.jpg) | ![商汤依同份提示词生成的 Vera 学院制服角色设定图](projects/SceneTurn/docs/readme/malfoy/vera-sensetime-sheet.jpg) |
-| 将「头肩特写 + 正侧背全身」写进同一张图的布局，统一背景、灯光、鞋底基线和配饰位置。 | 保留同一份提示词和参考图，直接查看两种模型分别如何处理脸型、肤色、发型和制服细节。 |
-
-角色图在统一的影棚环境里固定人物外观。拍摄海边场景时，分别把定妆图和海滩图接入视频节点，用各自的参考图控制人物外观与环境光线。
-
-### 纯文字生成与原始定妆
+## 纯文字生成与原始定妆
 
 | Vera 原始定妆 | 商汤纯文字生成 |
 | --- | --- |
