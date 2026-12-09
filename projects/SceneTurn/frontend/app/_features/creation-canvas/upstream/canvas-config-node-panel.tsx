@@ -1,18 +1,18 @@
 import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
-import { ArrowUp, ChevronDown, Film, ImagePlus, Link2, MousePointer2, Plus, Sparkle, SquarePen, Upload, Volume2, VolumeX } from 'lucide-react';
+import { ArrowUp, ChevronDown, Film, ImagePlus, Link2, MousePointer2, Plus, Sparkle, SquarePen, Upload } from 'lucide-react';
 
 import { canvasImageCharge, canvasImageSize, imageRatioFor } from '../canvas-image-settings';
 import { CanvasFilmControls, PromptPresets } from '../CanvasFilmControls';
 import { CanvasImageSpecs } from '../CanvasImageSpecs';
 import { CanvasPurposeSelect, type CanvasPurposeChoice } from '../CanvasPurposeSelect';
-import { canvasVideoModeOptions, canvasVideoModeSupported, canvasVideoRatio, canvasVideoRatios, canvasVideoReferenceImageIds, canvasVideoReferenceImageLimit, followsSourceVideoDuration, videoSourceLabels, type CanvasVideoCharge, type CanvasVideoSourceMode } from '../canvas-video-settings';
+import { CanvasVideoSpecs } from '../CanvasVideoSpecs';
+import { canvasVideoModeOptions, canvasVideoModeSupported, canvasVideoReferenceImageIds, canvasVideoReferenceImageLimit, videoSourceLabels, type CanvasVideoCharge, type CanvasVideoSourceMode } from '../canvas-video-settings';
 import { nodeDramaTask } from '../drama-tasks';
 import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata } from './canvas';
 import { imagePromptInputs, type NodeGenerationInput } from './canvas-node-generation';
 import { CanvasConfigComposer } from './canvas-config-composer';
 import { CanvasNodeReferenceBar } from './canvas-node-reference-bar';
-import { CanvasVideoSettings } from './canvas-node-prompt-panel';
 import type { ModelProfile } from '@/app/_utils/providerApi';
 import type { CanvasImageAuthorization } from '@/app/_utils/canvasImageApi';
 import './canvas-config-card.css';
@@ -138,8 +138,6 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
   const isImage = task.kind === 'image';
   const missingPurpose = purpose?.value === '';
   const capabilities = selectedProfile?.capabilities;
-  const durationRange = capabilities?.minDuration !== undefined && capabilities.maxDuration !== undefined
-    ? [capabilities.minDuration, capabilities.maxDuration] as [number, number] : undefined;
   const imageRatio = imageRatioFor(node.metadata);
   const imageSize = canvasImageSize(node.metadata, selectedProfile);
   const videoMode = node.metadata?.videoSourceMode ?? 'text';
@@ -175,13 +173,13 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
     : undefined;
 
   useEffect(() => {
-    if (!openMenu || openMenu === 'presets') return;
+    if (!openMenu || openMenu === 'presets' || (isVideo && openMenu === 'specifications')) return;
     const onPointerDown = (event: PointerEvent) => {
       if (event.target instanceof Node && !panelRef.current?.contains(event.target)) setOpenMenu(null);
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [openMenu]);
+  }, [isVideo, openMenu]);
 
   const toggleMenu = (menu: Menu) => setOpenMenu((current) => current === menu ? null : menu);
   const startReferenceSelection = () => {
@@ -236,10 +234,6 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
   };
 
   const positionedReferences = isVideo && (videoMode === 'frames' || usesMixedVideo || inputs.length > 0) || (isImage && linkedMedia.length > 0);
-  const videoRatio = canvasVideoRatio(node.metadata, selectedProfile);
-  const sourceDuration = followsSourceVideoDuration(selectedProfile?.id, videoMode);
-  const durationLabel = sourceDuration ? '跟随原视频时长' : `${node.metadata?.seconds || 5}s`;
-  const videoSpec = `${videoRatio === 'adaptive' ? '自适应' : videoRatio} ${node.metadata?.vquality || '720P'} ${durationLabel} 1个`;
   const imageSpec = `${imageRatio.id} 标准画质 ${imageSize ? `${imageSize.longEdge / 1024}K ` : ''}1张`;
   const prompt = node.metadata?.composerContent ?? node.metadata?.prompt ?? '';
   const visiblePrompt = prompt.replace(/@\[node:([^\]]+)\]/g, (_, id: string) => '@' + (videoMentionLabels.get(id) ?? connectedNodes.find((item) => item.id === id)?.title ?? '素材'));
@@ -310,11 +304,13 @@ function CanvasConfigNodePanelView({ ownerId, onChooseMediaReference, node, node
               {videoOptions.map(({ id, mode, label, disabled, reason }) => <button key={id} type="button" role="option" aria-selected={activeVideoOption?.id === id} className="canvas-config-option" data-testid={`video-mode-${id}`} disabled={disabled} title={reason} onClick={() => { if (mode) selectVideoMode(id, mode); }}>{label}</button>)}
             </div>
           </GeneratorMenu>}
-          {(isImage || isVideo) && <GeneratorMenu label="生成规格" testId="generation-specifications-trigger" open={openMenu === 'specifications'} onToggle={() => toggleMenu('specifications')} width="wide" trigger={<span>{isVideo ? videoSpec : imageSpec}</span>}>
-            {isVideo ? <CanvasVideoSettings node={node} model={model} onConfigChange={onConfigChange} resolutions={capabilities?.resolutions} durationRange={durationRange} sourceDuration={sourceDuration} ratios={canvasVideoRatios(node.metadata, selectedProfile)} ratio={videoRatio} inline /> : <CanvasImageSpecs metadata={node.metadata} profile={selectedProfile} update={(patch) => onConfigChange(node.id, patch)} />}
+          {isVideo && <CanvasVideoSpecs metadata={node.metadata} profile={selectedProfile} inputs={inputs} open={openMenu === 'specifications'}
+            onOpenChange={(open) => setOpenMenu(current => open ? 'specifications' : current === 'specifications' ? null : current)}
+            update={(patch) => onConfigChange(node.id, patch)} />}
+          {isImage && <GeneratorMenu label="生成规格" testId="generation-specifications-trigger" open={openMenu === 'specifications'} onToggle={() => toggleMenu('specifications')} width="wide" trigger={<span>{imageSpec}</span>}>
+            <CanvasImageSpecs metadata={node.metadata} profile={selectedProfile} update={(patch) => onConfigChange(node.id, patch)} />
           </GeneratorMenu>}
           {isImage && purpose && <CanvasPurposeSelect purpose={purpose} label="图片用途" disabled={busy || rewriting} onFocus={() => setOpenMenu(null)} />}
-          {isVideo && capabilities?.audio && <button type="button" title="生成声音" aria-label="生成声音" aria-pressed={node.metadata?.generateAudio !== 'false'} onClick={() => onConfigChange(node.id, { generateAudio: node.metadata?.generateAudio === 'false' ? 'true' : 'false' })}>{node.metadata?.generateAudio === 'false' ? <VolumeX size={17} /> : <Volume2 size={17} />}</button>}
           {(isImage || inlineVideo) && <button type="button" aria-label={isVideo ? '改写视频提示词' : '改写提示词'} title={rewriteHint} className="canvas-config-rewrite" data-testid={isVideo ? 'video-prompt-rewrite' : 'image-prompt-rewrite'}
             disabled={missingPurpose || busy || rewriting || Boolean(rewriteInputProblem)} aria-busy={rewriting} onClick={onRewritePrompt}><Sparkle size={20} fill="currentColor" strokeWidth={1.25} aria-hidden="true" /></button>}
           <button type="button" aria-label={actionLabel} title={missingPurpose ? '请先选择图片用途' : inputProblem || actionLabel} className="canvas-config-action" data-testid={actionId} disabled={missingPurpose || busy || !canGenerate || (task.kind === 'text' && !textConnected) || rewriting || mediaSubmissionBlocked} onClick={() => onGenerate(node.id, imageCharge?.authorization, videoCharge?.maxChargeCents)}><ArrowUp size={18} aria-hidden="true" /></button>

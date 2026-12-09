@@ -22,7 +22,7 @@ import { AudioLines, ChevronLeft, ChevronRight, Copy, Film, Focus, FolderOpen, G
 import { CanvasProviders } from '@/app/_features/creation-canvas/CanvasProviders';
 import { CanvasImageTaskCard, canvasImageStatus } from '@/app/_features/creation-canvas/CanvasImageTaskCard';
 import { canvasImageSize } from '@/app/_features/creation-canvas/canvas-image-settings';
-import { canvasVideoCharge, canvasVideoDuration, canvasVideoRatio, canvasVideoReferenceImageIds, canvasVideoReferenceImageLimit, canvasVideoModeSupported, followsSourceVideoDuration, type CanvasVideoSourceMode } from '@/app/_features/creation-canvas/canvas-video-settings';
+import { canvasVideoCharge, canvasVideoDuration, canvasVideoRatio, canvasVideoReferenceImageIds, canvasVideoReferenceImageLimit, canvasVideoResolution, canvasVideoModeSupported, type CanvasVideoSourceMode } from '@/app/_features/creation-canvas/canvas-video-settings';
 import { GenerationTaskCard, VideoGenerationReview, taskLabels } from '@/app/_features/creation-canvas/GenerationTaskCard';
 import { isMediaPromptTask, mediaPromptLabel, MediaPromptReview } from '@/app/_features/creation-canvas/MediaPromptReview';
 import type { ReviewedMediaPrompt, VideoPromptInputs } from '@/app/_utils/cloudApi';
@@ -171,7 +171,8 @@ function videoPromptInputs(node: CanvasNodeData, inputs: NodeGenerationInput[], 
 function videoQuoteKey(node: CanvasNodeData, profile: ModelProfile | undefined, inputs: NodeGenerationInput[]) {
   const metadata = node.metadata;
   const reference = flattenNodeInputs(inputs).find(item => item.nodeId === metadata?.referenceVideoNodeId)?.video;
-  return JSON.stringify([profile?.id, Number(metadata?.seconds || 5), metadata?.vquality || '720P', canvasVideoRatio(metadata, profile),
+  return JSON.stringify([profile?.id, canvasVideoDuration(profile?.id, metadata, inputs, profile?.capabilities),
+    canvasVideoResolution(metadata, profile?.capabilities), canvasVideoRatio(metadata, profile),
     videoPromptInputs(node, inputs, profile), reference?.storageKey, reference?.durationMs]);
 }
 
@@ -873,10 +874,13 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       const video = nodeDramaTask(source).id === 'clip';
       const inputs = video ? buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections) : [];
       const videoProfile = video ? getSelectedModel(source, 'video') : undefined;
-      if (followsSourceVideoDuration(videoProfile?.id, source.metadata?.videoSourceMode)) {
-        const duration = canvasVideoDuration(videoProfile?.id, source.metadata, inputs);
+      if (video) {
+        const duration = canvasVideoDuration(videoProfile?.id, source.metadata, inputs, videoProfile?.capabilities);
         if (duration === undefined) throw new Error('请先指定有时长信息的原视频。');
-        if (source.metadata?.seconds !== String(duration)) changeMetadata(source.id, { seconds: String(duration) });
+        if (duration < (videoProfile?.capabilities.minDuration ?? 1) || duration > (videoProfile?.capabilities.maxDuration ?? Infinity)) {
+          throw new Error('原视频时长超出当前模型支持的范围。');
+        }
+        if (Number(source.metadata?.seconds || 5) !== duration) changeMetadata(source.id, { seconds: String(duration) });
       }
       const expectedRevision = dirtyRef.current ? await saveCanvas() : current.revision;
       const { textGeneration } = await createTextGeneration(projectId, {
@@ -899,11 +903,11 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
       if (problem) throw new Error(problem);
       const metadata = source.metadata;
       const inputs = buildNodeGenerationInputs(source.id, displayNodes, canvasRef.current.connections);
-      const duration = canvasVideoDuration(selectedModel.id, metadata, inputs);
-      const prompt = rawPrompt(source), resolution = metadata?.vquality || '720P';
+      const limits = selectedModel.capabilities;
+      const duration = canvasVideoDuration(selectedModel.id, metadata, inputs, limits);
+      const prompt = rawPrompt(source), resolution = canvasVideoResolution(metadata, limits);
       const ratio = canvasVideoRatio(metadata, selectedModel);
       if (selectedModel && selectedModel.id !== 'wan-3-0' && !selectedModel.available) throw new Error(selectedModel.unavailableReason || '所选视频模型尚未准备');
-      const limits = selectedModel?.capabilities;
       if (duration === undefined || (limits?.resolutions && !limits.resolutions.includes(resolution)) || duration < (limits?.minDuration ?? 0) || duration > (limits?.maxDuration ?? Infinity)) {
         throw new Error('请为所选模型调整清晰度和时长');
       }

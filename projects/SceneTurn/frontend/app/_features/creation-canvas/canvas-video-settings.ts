@@ -4,6 +4,14 @@ import type { NodeGenerationInput } from './upstream/canvas-node-generation';
 
 export type CanvasVideoSourceMode = NonNullable<CanvasNodeMetadata['videoSourceMode']>;
 export type CanvasVideoCharge = { label: string; maxChargeCents?: number };
+type VideoCapabilities = ModelProfile['capabilities'];
+
+export function canvasVideoResolution(metadata?: CanvasNodeMetadata, capabilities?: VideoCapabilities) {
+  const quality = metadata?.vquality || '720P';
+  const supported = capabilities?.resolutions;
+  if (!supported?.length || supported.includes(quality)) return quality;
+  return supported.includes('720P') ? '720P' : supported[0];
+}
 
 export function followsSourceVideoDuration(profileId?: string, mode?: CanvasVideoSourceMode) {
   return profileId === 'happywan' && mode === 'edit';
@@ -20,21 +28,28 @@ function selectedVideoMilliseconds(metadata: CanvasNodeMetadata | undefined, inp
     .find(input => input.type === 'video' && input.nodeId === metadata.referenceVideoNodeId)?.video?.durationMs;
 }
 
-export function canvasVideoDuration(profileId: string | undefined, metadata: CanvasNodeMetadata | undefined, inputs: NodeGenerationInput[]) {
-  if (!followsSourceVideoDuration(profileId, metadata?.videoSourceMode)) return Number(metadata?.seconds || 5);
+export function canvasVideoDuration(profileId: string | undefined, metadata: CanvasNodeMetadata | undefined, inputs: NodeGenerationInput[], capabilities?: VideoCapabilities) {
+  if (!followsSourceVideoDuration(profileId, metadata?.videoSourceMode)) {
+    const saved = Number(metadata?.seconds || 5);
+    const seconds = capabilities && (!Number.isSafeInteger(saved) || saved <= 0) ? 5 : saved;
+    return Math.max(capabilities?.minDuration ?? -Infinity, Math.min(capabilities?.maxDuration ?? Infinity, seconds));
+  }
   const durationMs = selectedVideoMilliseconds(metadata, inputs);
   return durationMs != null && Number.isFinite(durationMs) && durationMs > 0 ? Math.ceil(durationMs / 1000) : undefined;
 }
 
-export function canvasVideoCharge(profile: (Pick<ModelProfile, 'available' | 'unavailableReason'> & { id?: string }) | undefined, rates: Record<string, unknown> | null | undefined,
+export function canvasVideoCharge(profile: (Pick<ModelProfile, 'available' | 'unavailableReason'> & Partial<Pick<ModelProfile, 'id' | 'capabilities'>>) | undefined, rates: Record<string, unknown> | null | undefined,
   metadata: CanvasNodeMetadata | undefined, inputs: NodeGenerationInput[]): CanvasVideoCharge {
   if (!profile) return { label: '正在读取视频模型配置' };
   if (!profile.available) return { label: profile.unavailableReason || '请在模型设置中连接视频模型' };
-  const rate = rates?.[metadata?.vquality || '720P'];
+  const rate = rates?.[canvasVideoResolution(metadata, profile.capabilities)];
   if (typeof rate !== 'number' || !Number.isSafeInteger(rate) || rate <= 0) return { label: '请在模型设置中核对视频价格' };
-  const seconds = canvasVideoDuration(profile.id, metadata, inputs);
+  const seconds = canvasVideoDuration(profile.id, metadata, inputs, profile.capabilities);
   if (seconds === undefined) return { label: '需要原视频的时长才能计算费用' };
   if (!Number.isSafeInteger(seconds) || seconds <= 0) return { label: '请选择视频时长' };
+  if (seconds < (profile.capabilities?.minDuration ?? 0) || seconds > (profile.capabilities?.maxDuration ?? Infinity)) {
+    return { label: '原视频时长超出当前模型支持的范围' };
+  }
   const mode = metadata?.videoSourceMode ?? 'text';
   let billableSeconds = seconds;
   if (mode !== 'text' && mode !== 'frames' && metadata?.referenceVideoNodeId) {

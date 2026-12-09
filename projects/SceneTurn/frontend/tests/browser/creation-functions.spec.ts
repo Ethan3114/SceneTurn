@@ -198,7 +198,8 @@ test('视频节点保存首尾帧、镜头剧本和画幅，真实确认卡展�
   await editor.getByTestId('generation-source-last').click();
   await editor.getByRole('combobox', { name: '尾帧', exact: true }).selectOption(endImage.id);
   await editor.getByTestId('generation-specifications-trigger').click();
-  await editor.getByLabel('视频比例').selectOption('9:16');
+  await page.getByRole('button', { name: '视频比例 9:16', exact: true }).click();
+  await page.keyboard.press('Escape');
   await editor.getByTestId('generation-prompt').fill('用静止镜头记录清晨。');
   await expect(editor.getByTestId('generation-input-problem')).toHaveCount(0);
   await page.getByTestId('canvas-save').click();
@@ -212,6 +213,7 @@ test('视频节点保存首尾帧、镜头剧本和画幅，真实确认卡展�
   expect(generation.status).toBe('awaiting_confirmation');
   expect(generation.reservedCents).toBe(0);
   expect(generation.remoteTaskId).toBeNull();
+  expect(generation.input).toMatchObject({ ratio: '9:16', duration: 5, resolution: '720P' });
   await editor.locator(`[data-task-id="${generation.id}"]`).getByTestId('generation-open-review').click();
   const card = page.getByRole('dialog', { name: '核对视频生成' });
   await expect(card.getByTestId('generation-composed-input')).toContainText('风吹过花丛');
