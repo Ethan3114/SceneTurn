@@ -31,6 +31,7 @@ def connection_view(connection: CodexConnection) -> dict:
     status = "revoked" if connection.revoked_at is not None else "expired" if connection.expires_at <= now else "online" if now - connection.last_seen_at <= ONLINE_WINDOW_SECONDS else "offline"
     return {"id": connection.id, "projectId": connection.project_id, "tools": connection.tools_json,
             "canGenerateImages": "native_image_v1" in connection.capabilities_json,
+            "canEnhanceVideo": "local_video_v1" in connection.capabilities_json,
             "clientVersion": connection.client_version, "status": status,
             "expiresAt": iso_timestamp(connection.expires_at), "lastSeenAt": iso_timestamp(connection.last_seen_at),
             "createdAt": iso_timestamp(connection.created_at)}

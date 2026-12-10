@@ -38,10 +38,11 @@ class ConnectionView(WireModel):
     last_seen_at: str
     created_at: str
     can_generate_images: bool = False
+    can_enhance_video: bool = False
 
 
 class ConnectionHeartbeat(WireModel):
-    capabilities: list[Literal["native_image_v1"]] | None = Field(default=None, max_length=1)
+    capabilities: list[Literal["native_image_v1", "local_video_v1"]] | None = Field(default=None, max_length=2)
 
 
 class ConnectionList(WireModel):

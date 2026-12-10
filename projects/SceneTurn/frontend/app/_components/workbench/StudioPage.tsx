@@ -2,6 +2,7 @@
 
 import { addAssetToSceneTimeline, adoptImagePrompt, saveCloudProject } from '@/app/_utils/cloudApi';
 import { CanvasBrowser, AssetThumbnail } from '@/app/_features/creation-canvas/CanvasBrowser';
+import { LocalVideoEnhancementDialog } from '@/app/_components/assets/LocalVideoEnhancementDialog';
 import { CanvasShortcutTable, CanvasToolDirectory, CharacterStudio, emptyCharacterForm, type CharacterForm } from '@/app/_features/creation-canvas/CanvasWorkspaceTools';
 import { CanvasVersionHistory } from '@/app/_features/creation-canvas/CanvasVersionHistory';
 import { useMaterialWorkspace } from '@/app/_features/material-workspace/store';
@@ -351,6 +352,7 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
   const [resizingId, setResizingId] = useState<string | null>(null);
   const [expandedBatches, setExpandedBatches] = useState<Set<string>>(new Set());
   const [preview, setPreview] = useState<CanvasNodeData | null>(null);
+  const [videoToEnhance, setVideoToEnhance] = useState<{ assetId: string; title: string } | null>(null);
   const [reviewTaskId, setReviewTaskId] = useState<string | null>(null);
   const [promptReviewId, setPromptReviewId] = useState<string | null>(null);
   const [splitNode, setSplitNode] = useState<CanvasNodeData | null>(null);
@@ -1929,6 +1931,8 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
             {canGroupSelectedNodes(selectedIds, canvas.nodes) && <button data-testid="canvas-group-selection" onClick={groupSelection}><Group size={14} />组合</button>}
             {canUngroupSelectedNodes(selectedIds, canvas.nodes) && <button data-testid="canvas-ungroup-selection" onClick={ungroupSelection}><Ungroup size={14} />取消组合</button>}
             {selectedResult?.metadata?.storageKey && <a href={assetContentUrl(selectedResult.metadata.storageKey)} download={selected.title}>下载素材</a>}
+            {selectedResult?.type === CanvasNodeType.Video && selectedResult.metadata?.storageKey && <button
+              data-testid="canvas-video-enhance" onClick={() => setVideoToEnhance({ assetId: selectedResult.metadata!.storageKey!, title: selectedResult.title })}>增强视频</button>}
             {selectedResult?.metadata?.storageKey && ['image', 'video', 'audio'].includes(selectedResult.type) && <button data-testid="canvas-adopt-to-timeline" disabled={busy || loadingCanvas} onClick={() => { void perform(async () => {
               if (dirtyRef.current) await saveCanvas();
               const current = await getCloudProject(projectId);
@@ -1989,6 +1993,8 @@ export default function StudioPage({ projectId, initialSceneId, embedded = false
             <label>资产名称<input name="name" required defaultValue={selected.title} maxLength={160}/></label><label>文件夹<input name="folder" placeholder="项目资产" maxLength={100}/></label><button disabled={busy}>保存到资产库</button></form></Modal>}
           {panel === 'versions' && selected && <Modal title="版本记录" open footer={null} onCancel={() => setPanel(null)}><CanvasVersionHistory key={selected.id} projectId={projectId} sceneId={sceneId} nodeId={selected.id}/></Modal>}
           <Modal title={preview?.title || '素材预览'} open={preview !== null} footer={null} onCancel={() => setPreview(null)} width={960}>{preview && <img src={preview.metadata?.storageKey ? assetContentUrl(preview.metadata.storageKey) : preview.metadata?.content} alt={preview.title} style={{ width: '100%', maxHeight: '75dvh', objectFit: 'contain' }} />}</Modal>
+          {videoToEnhance && <LocalVideoEnhancementDialog key={`${projectId}:${videoToEnhance.assetId}`} projectId={projectId}
+            assetId={videoToEnhance.assetId} title={videoToEnhance.title} onClose={() => setVideoToEnhance(null)} />}
           {productionNode && (productionNode.metadata?.productionTool==='director' ? <DirectorEditor key={productionNode.id} projectId={projectId} value={productionNode.metadata.directorScene} images={displayNodes.filter(n=>n.type===CanvasNodeType.Image)} onChange={directorScene=>changeMetadata(productionNode.id,{directorScene})} onSave={file=>saveProductionFile(productionNode,file)} onClose={()=>setProductionEditorId(null)}/> : <MediaCutEditor key={productionNode.id} projectId={projectId} sources={productionSources(productionNode.id)} audioOnly={productionNode.metadata?.productionTool==='audio-edit'} settings={productionNode.metadata?.editSettings || {}} onChange={editSettings=>changeMetadata(productionNode.id,{editSettings})} onSave={file=>saveProductionFile(productionNode,file)} onClose={()=>setProductionEditorId(null)}/>)}
           {scriptTableNode?.metadata?.scriptRows && <CanvasScriptTable title={scriptTableNode.title} legacy={scriptTableNode.metadata.scriptVersion === 'legacy' || scriptTableNode.title === '脚本（旧版）'} rows={scriptTableNode.metadata.scriptRows} onChange={(rows) => updateScriptTable(scriptTableNode.id, rows)} onClose={() => setScriptTableId(null)}
             images={displayNodes.flatMap((node) => node.type === 'image' && node.metadata?.storageKey && node.metadata.content ? [{ id: node.id, title: node.title, url: node.metadata.content }] : [])}

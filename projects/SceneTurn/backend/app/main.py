@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.exceptions import HTTPException
 
 from app.api import accounts, agents, assets, connections, context, conversations, generations, materials, media_tools, payments, projects, text_generations, settings as provider_settings
-from app.api import canvas_images, codex_images, deployment_dispatch, experience_analytics, media_candidates, providers, publications, transfers
+from app.api import canvas_images, codex_images, deployment_dispatch, experience_analytics, local_video, media_candidates, providers, publications, transfers
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.core.proxy import resolve_client_ip
@@ -123,6 +123,7 @@ for router in (accounts.router, projects.router, provider_settings.router, asset
 app.include_router(publications.router, prefix="/api/v1")
 app.include_router(providers.router, prefix="/api/v1")
 app.include_router(codex_images.router, prefix="/api/v1")
+app.include_router(local_video.router, prefix="/api/v1")
 app.include_router(canvas_images.router, prefix="/api/v1")
 app.include_router(experience_analytics.router, prefix="/api/v1")
 app.include_router(deployment_dispatch.router)

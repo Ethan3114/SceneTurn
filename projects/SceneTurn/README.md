@@ -178,6 +178,12 @@ npm run dev
 
 本机预览及手动配对使用 [连接Codex.command](连接Codex.command)。网页选择「手动配对」后按终端提示填写服务地址、配对标识和配对码。正式站手动连接的服务地址为 `https://sceneturn.ethan-g.online/api/v1`，本机预览使用 `http://127.0.0.1:8310/api/v1`。
 
+### 本机视频增强
+
+在项目素材页或画布的视频结果节点点击「增强视频」，再点击「开始本机增强」。已配对的 Mac 下载原片，运行 Real-ESRGAN 和 RIFE，把增强结果上传为项目里的新素材。处理期间可以关闭网页，保持电脑和 SceneTurn 连接程序运行即可。
+
+首次使用，在 Apple 芯片 Mac 上运行本目录的「安装SceneTurn连接程序.command」和「安装SceneTurn视频增强.command」。增强组件需要 `uv` 和 `ffmpeg`，可用 `brew install uv ffmpeg` 安装。支持最长 60 秒、长边不超过 1920 像素的原片，按原比例输出到 1080p 范围，帧率翻倍并保留声音。
+
 连接程序首次安装与本机检查在本产品目录执行：
 
 ```bash

@@ -6,6 +6,7 @@ import { useLocale, useTranslations } from 'next-intl';
 import { Clock3, Edit3, FileText, Film, Grid2X2, Image as ImageIcon, Library, List, PackageOpen, Plus, Search, Trash2, Upload } from 'lucide-react';
 
 import { DeleteAssetModal } from '@/app/_components/modals/DeleteAssetModal';
+import { LocalVideoEnhancementDialog } from '@/app/_components/assets/LocalVideoEnhancementDialog';
 import { RenameAssetModal } from '@/app/_components/modals/RenameAssetModal';
 import { Button } from '@/app/_components/ui/button';
 import { Input } from '@/app/_components/ui/input';
@@ -77,6 +78,7 @@ export default function AssetsPage() {
   const [isImporting, setIsImporting] = useState(false);
   const [assetToRename, setAssetToRename] = useState<ProjectAsset | null>(null);
   const [assetToDelete, setAssetToDelete] = useState<ProjectAsset | null>(null);
+  const [assetToEnhance, setAssetToEnhance] = useState<ProjectAsset | null>(null);
 
   const refreshProjects = () => {
     const nextProjects = listLocalProjects();
@@ -292,6 +294,7 @@ export default function AssetsPage() {
                           <span className="truncate">{formatFileSize(asset.metadata?.size, t('unknownSize'))}</span>
                         </div>
                         <Link href={getAssetStudioHref(locale, project.id, asset.id)} className="mt-1 block truncate text-xs text-sceneturn-muted transition hover:text-orange-100">{project.title}</Link>
+                        {asset.type === 'video' && <Button type="button" variant="glass" size="sm" className="mt-2" onClick={() => setAssetToEnhance({ project, asset })}>增强视频</Button>}
                       </div>
                     </article>
                   );
@@ -322,6 +325,7 @@ export default function AssetsPage() {
                       <Button asChild variant="glass" size="sm" className="hidden rounded-[12px] sm:inline-flex">
                         <Link href={getAssetStudioHref(locale, project.id, asset.id)}>{t('openCanvas')}</Link>
                       </Button>
+                      {asset.type === 'video' && <Button type="button" variant="glass" size="sm" onClick={() => setAssetToEnhance({ project, asset })}>增强视频</Button>}
                       <Button type="button" onClick={() => setAssetToRename({ project, asset })} variant="glass" size="compactIcon" className="rounded-[12px]" title={t('renameAsset')}>
                         <Edit3 size={14} />
                       </Button>
@@ -348,6 +352,8 @@ export default function AssetsPage() {
         onClose={() => setAssetToDelete(null)}
         onConfirm={handleDeleteAsset}
       />
+      {assetToEnhance && <LocalVideoEnhancementDialog key={assetToEnhance.asset.id} projectId={assetToEnhance.project.id}
+        assetId={assetToEnhance.asset.id} title={assetToEnhance.asset.name} onClose={() => setAssetToEnhance(null)} onReady={refreshProjects} />}
     </main>
   );
 }

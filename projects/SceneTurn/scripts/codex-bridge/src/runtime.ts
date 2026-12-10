@@ -5,6 +5,7 @@ import { z } from "zod";
 import { BridgeHttpError, ProjectApi } from "./api.js";
 import { CodexProtocol, type DynamicCall } from "./protocol.js";
 import { imageAccountAvailable, runNextImageJob } from "./image-runtime.js";
+import { pollVideoJobs, runNextVideoJob, videoRuntimeAvailable } from "./video-runtime.js";
 import { checkpointSchema, productRoot, stateDirectory, writePrivateJson, type Checkpoint, type Credentials } from "./storage.js";
 
 const toolSchema = z.object({ name: z.string(), description: z.string(), inputSchema: z.unknown() }).passthrough();
@@ -72,12 +73,18 @@ export async function runBridge(credentials: Credentials, once: boolean): Promis
   let checkpoint: Checkpoint | undefined;
   let usage: Record<string, unknown> | null = null;
   let activeTask: Promise<void> | undefined;
-  const shutdown = () => { ending = true; void currentProtocol?.close(); };
+  let videoTask: Promise<void> | undefined;
+  const videoController = new AbortController();
+  const shutdown = () => { ending = true; videoController.abort(); void currentProtocol?.close(); };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
   try {
     const imagesEnabled = await imageAccountAvailable();
-    await api.post("/connections/heartbeat", { capabilities: imagesEnabled ? ["native_image_v1"] : [] });
+    const videoEnabled = await videoRuntimeAvailable();
+    const capabilities = [...(imagesEnabled ? ["native_image_v1"] : []), ...(videoEnabled ? ["local_video_v1"] : [])];
+    await api.post("/connections/heartbeat", { capabilities });
+    if (videoEnabled && once && await runNextVideoJob(api, videoController.signal)) return;
+    if (videoEnabled && !once) videoTask = pollVideoJobs(api, videoController.signal);
     while (!ending) {
       await api.post("/connections/heartbeat");
       if (imagesEnabled && await runNextImageJob(credentials)) {
@@ -257,6 +264,8 @@ export async function runBridge(credentials: Credentials, once: boolean): Promis
       if (once) return;
     }
   } finally {
+    videoController.abort();
+    await videoTask;
     process.removeListener("SIGINT", shutdown);
     process.removeListener("SIGTERM", shutdown);
     await currentProtocol?.close();

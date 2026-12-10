@@ -1,14 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { lstat, mkdir } from "node:fs/promises";
+import { lstat, mkdir, readdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
+import { sceneTurnOrigin } from "./api.js";
 import { installedVersion } from "./protocol.js";
-import { prepareStateDirectory, stateDirectory } from "./storage.js";
+import { credentialSchema, prepareStateDirectory, readPrivateJson, stateDirectory } from "./storage.js";
 
-const origin = "https://sceneturn.ethan-g.online";
 const host = "127.0.0.1";
 const port = 3212;
 const pairingSchema = z.object({
@@ -40,12 +40,36 @@ export async function serveDesktopPairing(): Promise<void> {
   if (!directory.isDirectory() || directory.mode & 0o077) throw new Error("LOCAL_STATE_PERMISSION_INVALID");
 
   const workers = new Map<string, ChildProcess>();
+  function startWorker(projectId: string, pairing?: z.infer<typeof pairingSchema>) {
+    if (workers.has(projectId)) return;
+    const invocation = pairing ? ["pair", "--request-stdin", "--run"] : ["run"];
+    const child = spawn(process.execPath, ["--import", "tsx", command, ...invocation], {
+      cwd: fileURLToPath(new URL("../", import.meta.url)),
+      env: { ...process.env, SCENETURN_BRIDGE_STATE_DIR: resolve(root, projectId) },
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    workers.set(projectId, child);
+    child.once("close", () => workers.delete(projectId));
+    child.once("error", () => workers.delete(projectId));
+    child.stdin.on("error", () => child.kill());
+    child.stdin.end(pairing ? JSON.stringify({ ...pairing, apiBase: `${sceneTurnOrigin}/api/v1` }) : undefined);
+  }
+
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !z.uuid().safeParse(entry.name).success) continue;
+    const stored = await readPrivateJson(resolve(root, entry.name, "credentials.json")).catch(() => undefined);
+    const credentials = credentialSchema.safeParse(stored);
+    if (credentials.success && credentials.data.projectId === entry.name &&
+        credentials.data.apiBase === `${sceneTurnOrigin}/api/v1` && Date.parse(credentials.data.expiresAt) > Date.now()) {
+      startWorker(entry.name);
+    }
+  }
   const server = createServer({ headersTimeout: 5000, requestTimeout: 5000 }, (request, response) => {
-    if (request.headers.origin !== origin || request.headers.host !== `${host}:${port}`) {
+    if (request.headers.origin !== sceneTurnOrigin || request.headers.host !== `${host}:${port}`) {
       respond(response, 403);
       return;
     }
-    response.setHeader("Access-Control-Allow-Origin", origin);
+    response.setHeader("Access-Control-Allow-Origin", sceneTurnOrigin);
     response.setHeader("Vary", "Origin");
     if (request.url !== "/pair") {
       respond(response, 404);
@@ -62,18 +86,7 @@ export async function serveDesktopPairing(): Promise<void> {
       return;
     }
     void readPairing(request).then((pairing) => {
-      if (!workers.has(pairing.projectId)) {
-        const child = spawn(process.execPath, ["--import", "tsx", command, "pair", "--request-stdin", "--run"], {
-          cwd: fileURLToPath(new URL("../", import.meta.url)),
-          env: { ...process.env, SCENETURN_BRIDGE_STATE_DIR: resolve(root, pairing.projectId) },
-          stdio: ["pipe", "ignore", "ignore"],
-        });
-        workers.set(pairing.projectId, child);
-        child.once("close", () => workers.delete(pairing.projectId));
-        child.once("error", () => workers.delete(pairing.projectId));
-        child.stdin.on("error", () => child.kill());
-        child.stdin.end(JSON.stringify({ ...pairing, apiBase: `${origin}/api/v1` }));
-      }
+      startWorker(pairing.projectId, pairing);
       respond(response, 202);
     }, () => respond(response, 400));
   });
