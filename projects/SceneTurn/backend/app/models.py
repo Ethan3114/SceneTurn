@@ -1,4 +1,5 @@
 import time
+from datetime import date
 import uuid
 
 from sqlalchemy import JSON, Float, ForeignKey, Integer, String, Text, UniqueConstraint
@@ -108,6 +109,20 @@ class Session(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     expires_at: Mapped[float] = mapped_column(Float)
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class AccountLogin(Base):
+    __tablename__ = "account_logins"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    created_at: Mapped[float] = mapped_column(Float, default=time.time, index=True)
+
+
+class HomeDaily(Base):
+    __tablename__ = "home_daily"
+    day: Mapped[date] = mapped_column(primary_key=True)
+    views: Mapped[int] = mapped_column(Integer)
+    started_at: Mapped[float] = mapped_column(Float, default=time.time)
 
 
 class LoginFailure(Base):

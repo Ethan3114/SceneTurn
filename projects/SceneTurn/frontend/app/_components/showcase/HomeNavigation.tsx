@@ -31,6 +31,18 @@ export function HomeNavigation({ copy, locale, homeHref, studioHref, githubHref 
   const menu = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const progress = useRef<HTMLSpanElement>(null);
+  const counted = useRef(false);
+
+  useEffect(() => {
+    function countView() {
+      if (counted.current || document.visibilityState !== 'visible' || window.sceneturn) return;
+      counted.current = true;
+      navigator.sendBeacon('/api/v1/experience/home');
+    }
+    countView();
+    document.addEventListener('visibilitychange', countView);
+    return () => document.removeEventListener('visibilitychange', countView);
+  }, []);
 
   useEffect(() => {
     const homepage = header.current?.closest<HTMLElement>('[data-home]');

@@ -169,7 +169,7 @@ async def result(identifier: str, attempt: UUID = Form(), file: UploadFile = Fil
         if media.mime_type != "video/mp4" or abs(media.duration_ms - source.duration_ms) > 150 or min(media.width or 0, media.height or 0) < 2:
             raise AppError(422, "LOCAL_VIDEO_RESULT_INVALID", "增强结果的格式或时长与原片不符")
         project = require_project(session, job.project_id, job.owner_id)
-        asset = register_asset(session, project, media)
+        asset = register_asset(session, project, media, is_upload=False)
         job.result_id, job.status, job.progress = asset.id, "ready", 100
         session.commit()
         return {"job": job_view(job)}

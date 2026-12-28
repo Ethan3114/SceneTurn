@@ -16,6 +16,7 @@ from app.services.cloudbase_canvases import CloudBaseCanvasRepository
 from app.services.cloudbase_database import gateway_enabled
 from app.services.cloudbase_projects import CloudBaseProjectRepository
 from app.services.cloudbase_timeline import CloudBaseTimelineRepository
+from app.services.experience_analytics import add_event, script_content, timeline_changed
 from app.services.projects import create_project_record, empty_canvas, get_operation, iso_timestamp, lock_write, project_envelope, record_project_version, require_project, require_revision, require_scene, save_operation, scene_node, validate_project_assets
 from app.tools.story_tools import TimelineAssetInput, attach_timeline_asset, owned_asset
 from app.schemas import ProjectSnapshot
@@ -132,6 +133,8 @@ def save_project(project_id: str, body: ProjectSave, user: User = Depends(curren
     validate_project_assets(session, project, snapshot)
     snapshot["metadata"].pop("serverRevision", None)
     snapshot["createdAt"] = project.data_json["createdAt"]
+    if settings.analytics_admin_user_id and timeline_changed(project.data_json, snapshot):
+        add_event(session, user.id, project_id, "timeline", new_id())
     snapshot["updatedAt"] = iso_timestamp(time.time())
     project.title = snapshot["title"]
     project.data_json = snapshot
@@ -212,7 +215,10 @@ def save_canvas(project_id: str, scene_id: str, body: CanvasSave, user: User = D
     canvas = session.scalar(select(Canvas).where(Canvas.project_id == project_id, Canvas.scene_id == scene_id))
     if canvas is None:
         raise AppError(404, "CANVAS_NOT_FOUND", "场景画布不存在")
-    canvas.data_json = restore_canvas_private_data(canvas.data_json, snapshot.model_dump(by_alias=True, exclude_unset=True), public_nodes)
+    updated = restore_canvas_private_data(canvas.data_json, snapshot.model_dump(by_alias=True, exclude_unset=True), public_nodes)
+    if settings.analytics_admin_user_id and script_content(canvas.data_json) != script_content(updated):
+        add_event(session, user.id, project_id, "script", new_id())
+    canvas.data_json = updated
     canvas.updated_at = time.time()
     project.revision += 1
     project.updated_at = time.time()

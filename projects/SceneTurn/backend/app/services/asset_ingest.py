@@ -1,13 +1,14 @@
 import copy
 import time
 
-from app.models import Asset
+from app.core.config import get_settings
+from app.models import Asset, ProjectExperienceEvent, new_id
 from app.services.canvas_delivery import public_project_envelope
 from app.services.media import asset_view
 from app.services.projects import iso_timestamp, project_envelope, record_project_version
 
 
-def register_asset(session, project, media):
+def register_asset(session, project, media, *, is_upload=True):
     asset = Asset(owner_id=project.owner_id, project_id=project.id, generation_id=None, name=media.name,
                   relpath=media.relpath, poster_relpath=media.poster_relpath, mime_type=media.mime_type,
                   bytes=media.bytes, sha256=media.sha256, duration_ms=media.duration_ms,
@@ -28,6 +29,8 @@ def register_asset(session, project, media):
     project.data_json = snapshot
     project.revision += 1
     project.updated_at = now
+    if is_upload and get_settings().analytics_admin_user_id:
+        session.add(ProjectExperienceEvent(owner_id=project.owner_id, project_id=project.id, event="upload", operation_id=new_id()))
     record_project_version(session, project)
     return asset
 

@@ -10,7 +10,7 @@ from app.api.deps import LEGACY_SESSION_COOKIE, SESSION_COOKIE, current_user, ex
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError
 from app.core.security import hash_password, new_token, token_hash, verify_password
-from app.models import LoginFailure
+from app.models import AccountLogin, LoginFailure
 from app.models import Session as LoginSession
 from app.models import User, new_id
 from app.schemas import Credentials, OkResult, UserResult, UserView
@@ -104,6 +104,8 @@ def login(body: Credentials, request: Request, response: Response, session: Sess
         if failures is not None:
             session.delete(failures)
         issue_session(session, response, account.id)
+        if settings.analytics_admin_user_id:
+            session.add(AccountLogin(owner_id=account.id))
         session.commit()
         return {"user": {"id": account.id, "email": account.email}}
 

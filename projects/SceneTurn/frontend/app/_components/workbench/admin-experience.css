@@ -43,6 +43,22 @@
 .experience-dates label { display: grid; gap: 4px; font-size: 11px; color: var(--exp-muted); }
 .experience-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
 .experience-metrics span { color: var(--exp-muted); font-size: 12px; }
+.experience-options, .experience-options label { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.experience-options label { font-size: 13px; color: var(--exp-muted); }
+.experience-options input[type=checkbox] { min-height: auto; accent-color: var(--exp-accent); }
+.experience-metrics button { text-align: start; }
+.experience-actions p { font-size: 12px; line-height: 1.6; margin-block: 10px; }
+.experience-actions b { color: var(--exp-text); font-size: 20px; margin-inline: 5px; }
+.experience-action-row { display: grid; grid-template-columns: 100px repeat(6,minmax(0,1fr)); gap: 6px; padding-block: 8px; border-top: 1px solid var(--exp-border); }
+.experience-action-row h3 { font-size: 13px; align-self: center; }
+.experience-action-row button { text-align: start; padding: 8px; border-radius: 8px; background: var(--exp-raised); font-size: 12px; color: var(--exp-muted); }
+.experience-action-row strong { display: block; color: var(--exp-text); font-size: 21px; font-variant-numeric: tabular-nums; }
+.experience-actions button:hover, .experience-metrics button:hover, .experience-admin button[aria-pressed=true] { box-shadow: inset 0 0 0 1px var(--exp-accent); }
+.experience-admin [data-state=waiting_connection] { color: #ffcb89; }
+@media (max-width: 1220px) {
+  .experience-action-row { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .experience-action-row h3 { grid-column: 1 / -1; }
+}
 .experience-metrics strong, .experience-step-summary > strong { display: block; font-size: 34px; line-height: 1.2; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }
 .experience-charts { display: grid; grid-template-columns: minmax(0, 2.6fr) minmax(232px, 1fr); gap: 16px; }
 .experience-funnel-captions, .experience-step { display: grid; grid-template-columns: 160px minmax(60px, 1fr) 64px 76px; gap: 7px; text-align: end; align-items: center; }
