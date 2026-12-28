@@ -2,6 +2,13 @@ import { useEffect, useRef } from 'react';
 
 import { api } from '@/app/_utils/cloudApi';
 
+export function recordProjectExperience(projectId: string, event: 'editor' | 'play') {
+  if (window.sceneturn) return;
+  void api(`/projects/${encodeURIComponent(projectId)}/experience`, {
+    method: 'POST', keepalive: true, body: JSON.stringify({ event, operationId: crypto.randomUUID() }),
+  }).catch(() => { console.warn('体验行为记录未保存。'); });
+}
+
 export function useProjectExperience(projectId: string | null | undefined, event: 'editor' | 'play', ready: boolean) {
   const sent = useRef<string | undefined>(undefined);
 
@@ -10,8 +17,6 @@ export function useProjectExperience(projectId: string | null | undefined, event
     const key = `${projectId}:${event}`;
     if (sent.current === key) return;
     sent.current = key;
-    void api(`/projects/${encodeURIComponent(projectId)}/experience`, {
-      method: 'POST', keepalive: true, body: JSON.stringify({ event, operationId: crypto.randomUUID() }),
-    }).catch(() => { console.warn('体验行为记录未保存。'); });
+    recordProjectExperience(projectId, event);
   }, [event, projectId, ready]);
 }

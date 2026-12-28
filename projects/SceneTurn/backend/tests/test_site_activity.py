@@ -65,6 +65,10 @@ def run(step):
         client.post(path + "/assets", files={"file": ("story.txt", "第一幕，码头的钟声。".encode(), "text/plain")}).raise_for_status()
         current = client.get(path).raise_for_status().json()
         scene = current["canvases"][0]["sceneId"]
+        current["project"]["graphData"]["nodes"][0]["data"]["timeline"] = {"version": 2, "duration": 24, "tracks": []}
+        current["project"]["graphData"]["nodes"][1]["data"]["timeline"]["zoom"] = 64
+        current = client.put(path, json={"project": current["project"], "expectedRevision": current["revision"],
+                                         "operationId": str(uuid4())}).raise_for_status().json()
         current["project"]["graphData"]["nodes"][1]["data"]["timeline"]["duration"] = 12
         save = {"project": current["project"], "expectedRevision": current["revision"], "operationId": str(uuid4())}
         revision = client.put(path, json=save).raise_for_status().json()["revision"]
@@ -94,7 +98,7 @@ def run(step):
         assert client.get(url + "/accounts/" + excluded).status_code == 404
         history = client.get(url + "/accounts/" + uid).raise_for_status()
         assert creator["email"] not in history.text and "几个场景" not in history.text
-        for key in ("play", "script", "editor", "canvas", "login"):
+        for key in ("play", "script", "editor", "canvas", "login", "timeline"):
             assert sum(event["stage"] == key for event in history.json()["events"]) == 1
 
 

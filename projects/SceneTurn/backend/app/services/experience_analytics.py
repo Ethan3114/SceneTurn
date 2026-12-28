@@ -24,12 +24,20 @@ ACTIVITIES = (*STEPS, "login", "save", "ask", "material_chat", "script", "rewrit
 
 
 def timeline_changed(before, after):
+    def content(timeline):
+        if not timeline:
+            return None
+        tracks = [(track["type"], track.get("mediaRole"), track["name"], track.get("muted", False),
+                   track.get("hidden", False), track["clips"]) for track in timeline["tracks"]]
+        return timeline["duration"], timeline.get("bookmarks", []), tracks
+
     old = {n["id"]: n["data"].get("timeline") for n in before["graphData"]["nodes"]}
     for node in after["graphData"]["nodes"]:
         timeline = node["data"].get("timeline")
-        if node["id"] in old and old[node["id"]] != timeline:
+        previous = old.get(node["id"])
+        if previous and content(previous) != content(timeline):
             return True
-        if node["id"] not in old and timeline and any(track.get("clips") for track in timeline.get("tracks", [])):
+        if not previous and timeline and (timeline.get("bookmarks") or any(track["clips"] for track in timeline["tracks"])):
             return True
     return False
 

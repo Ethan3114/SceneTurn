@@ -11,6 +11,7 @@ import { useRuntimeSessionStore } from '@/app/_features/runtime-session/store';
 import { useClickOutside } from '@/app/_hooks/useClickOutside';
 import { isAssetWorkspaceOpen, useEditorStore } from '@/app/_store/useEditorStore';
 import { usePlayerStore } from '@/app/_store/usePlayerStore';
+import { recordProjectExperience } from '@/app/_hooks/useProjectExperience';
 import { getLocalizedPath, stripLocaleFromPath } from '@/app/_utils/localePaths';
 import { getEntryNodeId } from '@/app/_utils/graphRuntime';
 import { Input } from '../ui/input';
@@ -180,6 +181,7 @@ export default function TopBar() {
     startRuntimeSession(graph, { entryNodeId: startNode.id });
     setCurrentNode(startNode.id);
     setIsPlaying(true);
+    if (projectId) recordProjectExperience(projectId, 'play');
   };
 
   const showExportStatus = (message: string) => {

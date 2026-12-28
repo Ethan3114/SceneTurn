@@ -14,6 +14,11 @@ test('桌面试玩保留播放器焦点，退出后回到原入口', async ({ pa
   const id = new URL(page.url()).searchParams.get('id');
   if (!id) throw new Error('真实项目没有项目标识');
   const editedTitle = '试玩前保存的项目名称';
+  const plays = new Set<string>();
+  function recordPlay() {
+    return page.waitForResponse(response => response.url().endsWith(`/projects/${id}/experience`)
+      && response.request().method() === 'POST' && response.request().postDataJSON().event === 'play');
+  }
 
   for (const [route, width] of [['editor', 1280], ['nodes', 1440]] as const) {
     await test.step(`${width} 像素宽度的 ${route} 试玩`, async () => {
@@ -29,7 +34,11 @@ test('桌面试玩保留播放器焦点，退出后回到原入口', async ({ pa
       const preview = page.getByRole('button', { name: '试玩', exact: true });
       await expect(preview).toBeEnabled();
       await preview.focus();
+      const firstPlay = recordPlay();
       await page.keyboard.press('Enter');
+      const firstVisit = await firstPlay;
+      expect(firstVisit.ok()).toBe(true);
+      plays.add(firstVisit.request().postDataJSON().operationId);
 
       const player = page.getByRole('dialog', { name: '互动游戏播放器' });
       const exit = player.getByRole('button', { name: '退出', exact: true });
@@ -51,11 +60,16 @@ test('桌面试玩保留播放器焦点，退出后回到原入口', async ({ pa
       await expect(preview).toBeFocused();
       if (route === 'editor') await expect(scene).toBeVisible();
 
+      const replay = recordPlay();
       await page.keyboard.press('Enter');
+      const nextVisit = await replay;
+      expect(nextVisit.ok()).toBe(true);
+      plays.add(nextVisit.request().postDataJSON().operationId);
       await expect(exit).toBeFocused();
       await page.keyboard.press('Enter');
       await expect(player).toHaveCount(0);
       await expect(preview).toBeFocused();
     });
   }
+  expect(plays.size).toBe(4);
 });
