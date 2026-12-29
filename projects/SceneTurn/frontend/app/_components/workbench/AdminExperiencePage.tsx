@@ -29,12 +29,14 @@ const groups = [
 ];
 const states = { completed: '已完成', running: '进行中', failed: '任务失败', stopped: '任务已停止', unknown: '暂无状态记录', waiting_connection: '等待本机连接' };
 const stageSchema = z.enum(['registered', 'project', 'editor', 'submitted', 'result', 'play', 'delivered']);
+const scopes = { active: '期间活跃', all: '累计注册', new: '新增转化' } as const;
+const scopeSchema = z.enum(['active', 'all', 'new']);
 const stateSchema = z.enum(['completed', 'running', 'failed', 'stopped', 'unknown', 'waiting_connection']);
 type Stage = z.infer<typeof stageSchema>;
-const accountSchema = z.object({ id: z.string(), label: z.string(), stage: stageSchema, status: stateSchema, lastAt: z.number(),
+const accountSchema = z.object({ id: z.string(), label: z.string(), stage: stageSchema, reached: z.array(stageSchema), status: stateSchema, lastAt: z.number(),
   recent: z.string(), recentStatus: stateSchema, issues: z.array(stateSchema) });
 const dashboardSchema = z.object({ start: z.string(), end: z.string(), asOf: z.number(), page: z.number(), pageSize: z.number(), total: z.number(),
-  cumulative: z.number(), activities: z.record(z.string(), z.number()), homeViews: z.number().nullable(), trackingSince: z.number(),
+  scope: scopeSchema, cumulative: z.number(), activities: z.record(z.string(), z.number()), homeViews: z.number().nullable(), trackingSince: z.number(),
   funnel: z.array(z.object({ stage: stageSchema, count: z.number(), previous: z.number().nullable() })), accounts: z.array(accountSchema),
   pendingGeneration: z.object({ failed: z.number(), running: z.number(), stopped: z.number(), unknown: z.number(), waiting_connection: z.number() }) });
 const detailSchema = z.object({ account: accountSchema,
@@ -54,6 +56,8 @@ export default function AdminExperiencePage() {
   const [includeTests, setIncludeTests] = useState(false);
   const [criteria, setCriteria] = useState(range);
   const [stage, setStage] = useState<Stage | ''>('');
+  const [scope, setScope] = useState<keyof typeof scopes>('active');
+  const [pendingOnly, setPendingOnly] = useState(false);
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
@@ -71,6 +75,8 @@ export default function AdminExperiencePage() {
     if (!allowed) return;
     const request = new AbortController();
     const params = new URLSearchParams(queryDates);
+    params.set('scope', scope);
+    if (pendingOnly) params.set('pending_only', 'true');
     if (stage) params.set('stage', stage);
     if (activity) params.set('activity', activity);
     if (query) params.set('q', query);
@@ -79,7 +85,7 @@ export default function AdminExperiencePage() {
       if (!request.signal.aborted) setMetrics(dashboardSchema.parse(payload));
     }).catch((problem: unknown) => { if (!request.signal.aborted) setError(errorText(problem)); });
     return () => request.abort();
-  }, [allowed, queryDates, stage, activity, query, page, refresh]);
+  }, [allowed, queryDates, stage, activity, query, page, refresh, scope, pendingOnly]);
 
   useEffect(() => {
     if (!allowed || !detailId) return;
@@ -92,6 +98,7 @@ export default function AdminExperiencePage() {
 
   function chooseStep(step: Stage | '') {
     setError('');
+    setPendingOnly(false);
     setActivity('');
     setQuery('');
     setSearch('');
@@ -121,6 +128,7 @@ export default function AdminExperiencePage() {
   const submitted = counts.submitted ?? 0;
   const results = counts.result ?? 0;
   const pending = metrics?.pendingGeneration;
+  const strict = metrics?.scope === 'new';
   const badges = ['', 'active', 'registered', 'returning'];
 
   return <main className="experience-admin">
@@ -146,7 +154,7 @@ export default function AdminExperiencePage() {
         {error && <p role="alert" className="experience-error">{error}</p>}
         {!metrics && !error && <p role="status">正在读取体验数据…</p>}
         <div className="experience-metrics">{badges.map(key => <button type="button" className="experience-card" key={key}
-          aria-pressed={!stage && activity === key} onClick={() => chooseActivity(key)}>
+          aria-pressed={!stage && !pendingOnly && activity === key} onClick={() => chooseActivity(key)}>
           <span>{key ? activities[key] : '累计注册'}</span><strong>{(key ? metrics?.activities[key] : metrics?.cumulative) ?? '—'}</strong></button>)}</div>
         <section className="experience-card experience-actions">
           <div className="experience-page-heading"><h2>期间行为人数</h2><p>未登录首页浏览 <b>{metrics?.homeViews ?? '—'}</b> 次</p></div>
@@ -159,33 +167,41 @@ export default function AdminExperiencePage() {
         </section>
         <div className="experience-charts">
           <section className="experience-card experience-funnel" aria-labelledby="experience-funnel-title">
-            <h2 id="experience-funnel-title">新增账号 · 创作体验漏斗</h2>
-            <div className="experience-funnel-captions" aria-hidden="true"><span>到达人数</span><span>较上一步</span></div>
-            {metrics?.funnel.map((item, index) => <button key={item.stage} type="button" className="experience-step" aria-pressed={stage === item.stage} onClick={() => chooseStep(item.stage)}>
+            <div className="experience-page-heading"><h2 id="experience-funnel-title">{strict ? '新增账号转化漏斗' : '创作体验进度'}</h2>
+              <div className="experience-scopes" role="group" aria-label="进度统计范围">
+                {scopeSchema.options.map(key => <button key={key} type="button" aria-pressed={scope === key}
+                  onClick={() => { setScope(key); chooseStep(''); }}>{scopes[key]}</button>)}
+              </div>
+            </div>
+            <div className="experience-funnel-captions" aria-hidden="true"><span>到达人数</span><span>{strict ? '较上一步' : '账号占比'}</span></div>
+            {metrics?.funnel.map((item, index) => <button key={item.stage} type="button" className="experience-step" aria-pressed={stage === item.stage} onClick={() => {
+              chooseStep(item.stage); document.getElementById('experience-users')?.scrollIntoView({ block: 'start' });
+            }}>
               <span className="experience-step-name"><small>{String(index + 1).padStart(2, '0')}</small>{stages[item.stage]}</span>
               <span className="experience-bar-area" aria-hidden="true"><span className="experience-bar" style={{ width: `${counts.registered ? item.count / counts.registered * 100 : 0}%` }} /></span>
-              <strong>{item.count}</strong><span>{percent(item.count, item.previous)}</span>
+              <strong>{item.count}</strong><span>{percent(item.count, strict ? item.previous : counts.registered ?? 0)}</span>
             </button>)}
-            {metrics?.funnel[0]?.count === 0 && <p className="experience-funnel-note">所选日期暂无符合统计范围的注册账号。</p>}
-            <p className="experience-funnel-note">仅统计期间注册并在同一项目内依次完成步骤的账号。点击步骤查看停留名单。跳过步骤的行为计入上方各项人数。</p>
+            {metrics?.funnel[0]?.count === 0 && <p className="experience-funnel-note">当前范围暂无符合条件的账号。</p>}
+            <p className="experience-funnel-note">{strict ? '统计期间注册、在同一项目中依次完成步骤的账号。' :
+              `统计${metrics?.scope === 'all' ? '截至结束日期注册的全部账号' : '期间活跃的新老账号'}。按截至结束日期的实际记录逐项去重，允许跨项目和跳步，百分比以本组账号数为准。`}点击步骤查看到达名单。</p>
           </section>
-          <section className="experience-card experience-step-summary"><h2>漏斗内生成结果</h2><p>提交素材生成</p><strong>{metrics ? submitted : '—'}</strong><span> 位提交</span>
+          <section className="experience-card experience-step-summary"><h2>{metrics && scopes[metrics.scope]} · 生成结果</h2><p>提交素材生成</p><strong>{metrics ? submitted : '—'}</strong><span> 位提交</span>
             <div className="experience-progress" aria-hidden="true"><span style={{ width: `${submitted ? results / submitted * 100 : 0}%` }} /></div>
             <dl><div><dt>已获得首份结果</dt><dd>{metrics ? results : '—'} 位</dd></div><div><dt>尚未获得结果</dt><dd>{metrics ? submitted - results : '—'} 位</dd></div></dl>
             <p className="experience-summary-note">{pending && submitted > results ? `${pending.failed} 位遇到失败，${pending.running} 位正在生成，${pending.waiting_connection} 位等待连接，${pending.stopped} 位已停止，${pending.unknown} 位暂无状态记录。` : '提交生成后，按结果入库时间统计。'}</p>
-            <button type="button" className="experience-button experience-primary" disabled={stage !== 'submitted' && submitted === results} onClick={() => {
-              chooseStep('submitted'); document.getElementById('experience-users')?.scrollIntoView({ block: 'start' });
-            }}>{stage === 'submitted' ? '清除步骤筛选' : `查看这 ${submitted - results} 位用户`}</button>
+            <button type="button" className="experience-button experience-primary" disabled={!pendingOnly && submitted === results} onClick={() => {
+              chooseStep(''); setPendingOnly(!pendingOnly); document.getElementById('experience-users')?.scrollIntoView({ block: 'start' });
+            }}>{pendingOnly ? '清除步骤筛选' : `查看这 ${submitted - results} 位用户`}</button>
           </section>
         </div>
         <section className="experience-card experience-accounts" id="experience-users"><div className="experience-page-heading">
-          <div><h2>用户进度</h2><p>{stage ? `${stages[stage]} · 停留在此步` : activity ? activities[activity] : '累计注册'} {metrics ? `· ${metrics.total} 位` : ''}</p></div>
+          <div><h2>用户进度</h2><p>{stage || pendingOnly ? `${scopes[scope]} · ${stage ? stages[stage] : '尚未获得结果'}` : activity ? activities[activity] : '累计注册'} {metrics ? `· ${metrics.total} 位` : ''}</p></div>
           <form className="experience-search" onSubmit={event => { event.preventDefault(); setError(''); setQuery(search.trim()); setPage(1); }}>
             <input aria-label="搜索账号" value={search} onChange={event => setSearch(event.target.value)} placeholder="输入账号编号或完整邮箱" maxLength={100} />
-            <button className="experience-button">搜索</button>{(stage || activity || query) && <button type="button" className="experience-button" onClick={() => chooseStep('')}>清除筛选</button>}
+            <button className="experience-button">搜索</button>{(stage || activity || query || pendingOnly) && <button type="button" className="experience-button" onClick={() => chooseStep('')}>清除筛选</button>}
           </form></div>
-          <div className="experience-table-scroll"><table><thead><tr><th>账号</th><th>最近行为</th><th>期间受阻</th><th>最近活动</th><th>操作</th></tr></thead>
-            <tbody>{metrics?.accounts.map(account => <tr key={account.id}><th scope="row">{account.label}</th><td>{activities[account.recent]}</td>
+          <div className="experience-table-scroll"><table><thead><tr><th>账号</th><th>实际进度</th><th>最近行为</th><th>期间受阻</th><th>最近活动</th><th>操作</th></tr></thead>
+            <tbody>{metrics?.accounts.map(account => <tr key={account.id}><th scope="row">{account.label}</th><td>{stages[account.stage]}</td><td>{activities[account.recent]}</td>
               <td>{account.issues.length ? account.issues.map(code => <div key={code} data-state={code}>{states[code]}</div>) : '—'}</td><td>{timestamp(account.lastAt)}</td>
               <td><button type="button" className="experience-link" onClick={() => openAccount(account.id)}>查看轨迹<span className="sr-only"> {account.label}</span></button></td></tr>)}</tbody></table></div>
           {metrics?.accounts.length === 0 && <p className="experience-empty">当前筛选下暂无用户记录。</p>}
@@ -203,6 +219,9 @@ export default function AdminExperiencePage() {
       {!detail && !detailError && <p role="status">正在读取用户轨迹…</p>}
       {detail && <><h3>{detail.account.label}</h3><p>最近活动 {timestamp(detail.account.lastAt)} · 北京时间</p>
         <div className="experience-card experience-last"><span>最近行为</span><strong>{activities[detail.account.recent]}</strong><span data-state={detail.account.recentStatus}>{states[detail.account.recentStatus]}</span></div>
+        <h4>实际进度 · {detail.account.reached.length} / {stageSchema.options.length}</h4>
+        <ul className="experience-reached">{stageSchema.options.map(key => <li key={key}><span>{stages[key]}</span>
+          {detail.account.reached.includes(key) ? <span data-state="completed">已达到</span> : <span>暂无记录</span>}</li>)}</ul>
         <h4>体验时间线</h4><ol>{detail.events.map((item, index) => <li key={`${item.stage}-${index}`}><span data-state={item.status}>{activities[item.stage]}{item.stage.endsWith('_status') && ` · ${states[item.status]}`}</span><time dateTime={new Date(item.at * 1000).toISOString()}>{timestamp(item.at)}</time></li>)}</ol>
         <p>此处只显示业务事件和时间。</p></>}
     </dialog>

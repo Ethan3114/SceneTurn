@@ -88,7 +88,18 @@ def run(step):
         assert data["total"] == data["homeViews"] == data["active"] == data["cumulative"] == 1
         assert data["returning"] == 0 and data["accounts"][0]["id"] == uid
         assert data["accounts"][0]["issues"] == ["waiting_connection"]
-        assert [row["count"] for row in data["funnel"]] == [1, 1, 1, 0, 0, 0, 0]
+        assert data["scope"] == "active"
+        assert [row["count"] for row in data["funnel"]] == [1, 1, 1, 0, 0, 1, 0]
+        assert data["accounts"][0]["stage"] == "play"
+        assert data["accounts"][0]["reached"] == ["registered", "project", "editor", "play"]
+        assert client.get(url + "?stage=editor").raise_for_status().json()["total"] == 1
+        assert client.get(url + "?stage=play").raise_for_status().json()["total"] == 1
+        assert client.get(url + "?pending_only=true").raise_for_status().json()["total"] == 0
+        strict = client.get(url + "?scope=new").raise_for_status().json()
+        assert [row["count"] for row in strict["funnel"]] == [1, 1, 1, 0, 0, 0, 0]
+        assert client.get(url + "?stage=play&scope=new").raise_for_status().json()["total"] == 0
+        assert client.get(url + "?scope=all&include_admin=true").raise_for_status().json()["funnel"][0]["count"] == 2
+        assert client.get(url + "?scope=invalid").status_code == 422
         for key in ("registered", "editor", "login", "ask", "play", "waiting_connection", "upload", "canvas", "script", "timeline"):
             assert data["activities"][key] == 1, key
         assert client.get(url + "?include_tests=true").json()["total"] == 2

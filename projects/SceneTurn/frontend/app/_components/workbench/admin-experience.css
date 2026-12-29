@@ -67,6 +67,12 @@
 .experience-step { width: 100%; min-height: 42px; padding: 4px 10px; border-radius: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
 .experience-step:hover, .experience-step[aria-pressed='true'] { background: #262d4a; }
 .experience-step-name { display: flex; align-items: center; gap: 9px; text-align: start; }
+.experience-scopes { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--exp-bg); border-radius: 10px; }
+.experience-scopes button { padding: 7px 9px; border-radius: 7px; color: var(--exp-muted); font-size: 12px; }
+.experience-scopes button[aria-pressed=true] { background: var(--exp-border); color: var(--exp-text); }
+.experience-reached { padding: 0; list-style: none; }
+.experience-reached li { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; padding-block: 5px; }
+.experience-reached li span:last-child:not([data-state]) { color: var(--exp-muted); }
 .experience-bar-area { display: grid; justify-items: center; }
 .experience-bar { height: 15px; border-radius: 4px; background: #8795e3; }
 .experience-step[aria-pressed='true'] .experience-bar { background: var(--exp-accent); }

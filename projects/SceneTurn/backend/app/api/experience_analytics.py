@@ -31,6 +31,7 @@ class ProgressRow(WireModel):
     id: str
     label: str
     stage: Stage
+    reached: list[Stage]
     status: State
     last_at: float
     recent: str
@@ -58,6 +59,7 @@ class JourneyDetail(WireModel):
 class AnalyticsView(WireModel):
     start: date
     end: date
+    scope: Literal["active", "all", "new"]
     as_of: float
     funnel: list[StageCount]
     accounts: list[ProgressRow]
@@ -127,36 +129,47 @@ def record_visit(project_id: UUID, body: ExperienceVisit, user: UserView = Depen
 def dashboard(response: Response, start: date | None = None, end: date | None = None, stage: Stage | None = None,
               q: Annotated[str, Query(max_length=100)] = "", page: Annotated[int, Query(ge=1)] = 1,
               include_admin: bool = False, include_tests: bool = False, activity: str = "",
+              scope: Literal["active", "all", "new"] = "active", pending_only: bool = False,
               user: UserView = Depends(require_analytics_admin), session: Session = Depends(get_db),
               settings: Settings = Depends(get_settings)):
     response.headers["Cache-Control"] = "private, no-store"
     if activity and activity not in (*ACTIVITIES, "active", "returning"):
         raise AppError(422, "ANALYTICS_ACTIVITY_INVALID", "请选择有效的行为")
     start, end, until, accounts = cohort_records(session, user, settings, start, end, include_admin, include_tests)
-    records = [item for item in accounts if "registered" in item["activities"]]
+    records = []
     for item in accounts:
         if item["active"]:
             item["activities"].add("active")
             if "registered" not in item["activities"]:
                 item["activities"].add("returning")
+        if scope == "new":
+            if "registered" not in item["activities"]:
+                continue
+            item["steps"] = [event.stage for event in item["completed"]]
+        else:
+            if scope == "active" and not item["active"]:
+                continue
+            item["steps"] = item["reached"]
+        records.append(item)
     totals = {key: sum(key in item["activities"] for item in accounts) for key in (*ACTIVITIES, "active", "returning")}
     tracking_since = session.scalar(select(func.min(HomeDaily.started_at)))
     home_views = session.scalar(select(func.sum(HomeDaily.views)).where(HomeDaily.day.between(start, end)))
-    counts = [sum(len(item["completed"]) > index for item in records) for index in range(len(STEPS))]
-    funnel = [{"stage": step, "count": counts[index], "previous": counts[index - 1] if index else None}
+    counts = [sum(step in item["steps"] for item in records) for step in STEPS]
+    funnel = [{"stage": step, "count": counts[index], "previous": counts[index - 1] if index and scope == "new" else None}
               for index, step in enumerate(STEPS)]
     pending = {name: 0 for name in ("running", "failed", "stopped", "unknown", "waiting_connection")}
-    for item in records:
-        if item["completed"][-1].stage == "submitted":
-            state = item["status"] if item["status"] in pending else "unknown"
-            pending[state] += 1
+    awaiting = [item for item in records if "submitted" in item["steps"] and "result" not in item["steps"]]
+    for item in awaiting:
+        status = item["status"] if scope == "new" else item["generation"]
+        pending[status if status in pending else "unknown"] += 1
     query = q.strip().casefold()
-    filtered = [item for item in (records if stage else accounts) if (stage is None or item["completed"][-1].stage == stage)
+    candidates = awaiting if pending_only else records if stage else accounts
+    filtered = [item for item in candidates if (stage is None or stage in item["steps"])
                 and (not activity or activity in item["activities"])
                 and (not query or query in item["label"].casefold() or query in item["id"] or query == item["email"].casefold())]
     page = min(page, max(1, (len(filtered) + PAGE_SIZE - 1) // PAGE_SIZE))
     offset = (page - 1) * PAGE_SIZE
-    return {"start": start, "end": end, "as_of": until, "funnel": funnel, "page": page, "page_size": PAGE_SIZE,
+    return {"start": start, "end": end, "as_of": until, "scope": scope, "funnel": funnel, "page": page, "page_size": PAGE_SIZE,
             "cumulative": len(accounts), "active": totals["active"], "returning": totals["returning"],
             "activities": totals, "tracking_since": tracking_since, "home_views": (home_views or 0) if tracking_since < until else None,
             "pending_generation": pending, "total": len(filtered), "accounts": [public_record(item) for item in filtered[offset:offset + PAGE_SIZE]]}

@@ -214,10 +214,14 @@ def experience_records(session, since, until, admin, tests, account_id=None, *, 
         label = f"{kind} · {owner[:8].upper()}"
         last_status = (statuses[-1].status if statuses else "unknown") if completed[-1].stage == "submitted" else "completed"
         events = sorted([registered, *history[owner]], key=lambda event: event.at)
+        observed = {event.stage for event in events}
+        reached = [step for step in STEPS if step in observed]
+        latest_generation = next((event.status for event in reversed(events) if event.stage == "generation_status"), "unknown")
         period = [e for e in events if e.at >= since]
         actions_taken = {e.stage for e in period if e.stage in ACTIVITIES}
         flags = {e.status for e in period if e.status in {"waiting_connection", "failed", "stopped"}}
         records.append({"id": owner, "label": label, "email": email, "completed": completed,
+                        "reached": reached, "generation": latest_generation,
                         "status": last_status, "lastAt": events[-1].at, "events": events,
                         "activities": actions_taken | flags, "active": bool(actions_taken - {"result", "delivered"}),
                         "issues": sorted(flags)})
@@ -225,6 +229,8 @@ def experience_records(session, since, until, admin, tests, account_id=None, *, 
 
 
 def public_record(record):
-    return {"id": record["id"], "label": record["label"], "stage": record["completed"][-1].stage,
-            "status": record["status"], "lastAt": record["lastAt"], "recent": record["events"][-1].stage,
+    stage = record["reached"][-1]
+    return {"id": record["id"], "label": record["label"], "stage": stage, "reached": record["reached"],
+            "status": record["generation"] if stage == "submitted" else "completed",
+            "lastAt": record["lastAt"], "recent": record["events"][-1].stage,
             "recentStatus": record["events"][-1].status, "issues": record["issues"]}
